@@ -1,39 +1,7 @@
 import { AppConfig, NoteFile, TerminalOutputLine } from '../types';
 import { encryptWithGpg, decryptWithGpg } from './crypto';
-import { readNote, saveNote, loadAllNotes, saveAppConfig, saveAllNotes } from './storage';
-import { listGistFiles, fetchFromGist, syncToGist, deleteFromGist } from './gist';
-
-export const A_INFO_LINES: string[] = [
-  '用法: a [機密筆記內容/支援多行]    # 本地追加寫入年度機密檔案 (純本地不自動上傳)',
-  '      cat 檔案 | a                 # 管道串流寫入',
-  '      a -a                         # 解密並列印今年度機密文檔',
-  '        -aes                       # 加密推送年度機密檔案',
-  '        -aus                       # 明文推送年度機密檔案',
-  '      a -b                         # 操作全部',
-  '        -bd                        # 拉取遠端 Gist 全部文件，覆蓋本地檔案目錄',
-  '        -bs                        # 推送本地檔案目錄全部文件，覆蓋遠端 Gist 倉庫',
-  '      a -d [文件名]                # 下載',
-  '      a -e [文件名]                # 強制加密模式',
-  '      a -f [文件名]                # 刪除檔案/遠端檔案',
-  '      a -i [不可參數搭配]          # 系統重新配置 /密鑰/Gist ID/檔案目錄/Token',
-  '      a -k                         # 金鑰審計清單',
-  '      a -l                         # 檢索雲端 Gist 倉庫全部檔案清單',
-  '      a -m [文件名] [新文件名]     # 重命名',
-  '      a -n [文件名] [文件內容]     # 創建新文件 在雲端/本地',
-  '      a -o [目標路徑或./]          # 指定檔名/本地操作',
-  '      a -p [密碼] [檔案]           # 對稱 S2K 密碼防窮舉加密',
-  '      a -r1 或 a -r 1              # 刪除年度機密檔案【倒數第 1 行】',
-  '      a -r1-100 或 a -r 1-100      # 刪除年度機密檔案【倒數 1 至 100 行】',
-  '      a -r [關鍵字]                # 刪除年度機密檔案 包含該關鍵字的所有行',
-  '      a -s [文件名]                # 推送',
-  '      a -t [標籤] [密鑰]           # 新增 TOTP 註冊驗證密鑰',
-  '        -t                         # 列印所有 TOTP 標籤',
-  '        -t [標籤]                  # 列印 6 位動態碼',
-  '      a -u                         # 強制明文模式',
-  '      a -w                         # 【網頁管理引擎】啟動 Web 視覺化管理後台',
-  '      a -x [文件名]                # 解密一層加密封裝',
-];
-
+import { readNote, saveNote, loadAllNotes, saveAppConfig } from './storage';
+import { listGistFiles, fetchFromGist, syncToGist } from './gist';
 
 export async function executeCommand(
   rawInput: string,
@@ -49,15 +17,13 @@ export async function executeCommand(
   const addLine = (
     text: string,
     color?: 'green' | 'cyan' | 'yellow' | 'red' | 'gray' | 'white' | 'purple',
-    isBold?: boolean,
-    bg?: 'lightRed' | 'lightBlue' | 'none'
+    isBold?: boolean
   ) => {
     lines.push({
       id: Math.random().toString(36).substring(2, 9),
       text,
       color,
       isBold,
-      bg,
     });
   };
 
@@ -76,42 +42,68 @@ export async function executeCommand(
     return [{ id: 'clear', text: '__CLEAR__' }];
   }
 
-  if (rootCommand === 'cat' && (args[0] === 'a.info' || args[0] === '/a.info' || args[0] === './a.info')) {
-    for (const infoLine of A_INFO_LINES) {
-      addLine(infoLine);
-    }
-    return lines;
-  }
-
-  if (rootCommand === 'help' || (rootCommand === 'a' && (args[0] === 'help' || args[0] === '-h' || args[0] === '--help'))) {
-    addLine('🛡️ Cyber-NOte 指令說明手冊 (/a.info)', 'white', true);
+  if (rootCommand === 'help') {
+    addLine('🛡️ Cyber-Forge (Project a) 指令說明手冊', 'white', true);
     addLine('------------------------------------------------------------', 'gray');
-    for (const infoLine of A_INFO_LINES) {
-      addLine(infoLine);
-    }
+    addLine('  a [靈感內容...]            寫入筆記：自動拼接並以 GPG 公鑰加密封存', 'cyan');
+    addLine('  a -a / a --all            解密並雙色交替檢視今年本地筆記', 'green');
+    addLine('  a -a [年份/檔名]           檢視指定年份或雲端/本地檔案', 'cyan');
+    addLine('  a -s / a --sync           推送當前年度加密筆記至 GitHub Gist', 'green');
+    addLine('  a -s [檔名] --raw         明文模式外傳檔案至 Gist (-u)', 'yellow');
+    addLine('  a -l / a --list           掃描並列出 GitHub Gist 雲端倉庫檔案清單', 'cyan');
+    addLine('  a -d --all                批量下載 GitHub Gist 雲端倉庫全部檔案', 'green');
+    addLine('  a -d [檔名] -o [目標路徑]   自訂檔名或加 ./ 下載文件到本地工作目錄', 'green');
+    addLine('  a -d [檔名] [-x]          下載雲端檔案 (-x 為自動破甲解密還原)', 'green');
+    addLine('  a -r [關鍵字/倒數行/區間]   行級刪除：過濾指定內容重新加密存盤', 'yellow');
+    addLine('  a -w / a --web [status/stop] 調度 JS 網頁管理引擎 (可開可關，預設關閉)', 'cyan');
+    addLine('  a --set-dir [路徑]         修改本地存儲錨定目錄', 'purple');
+    addLine('  a --init                  啟動 3-步驟智慧配置精靈', 'purple');
     return lines;
   }
 
-  // 1.5 Handle web command a -w (and graceful compatibility for a --web)
+  // 1.5 Handle web command a -w / a --web directly
   if (args[0] === '-w' || args[0] === '--web') {
-    if (args[0] === '--web') {
-      addLine('💡 提示：長參數 "--web" 已全面精簡為短參數 "-w"，已為您無縫自動執行。', 'gray');
+    const sub = args[1];
+    if (sub === 'stop') {
+      try {
+        await fetch('/api/web/state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'standby' }),
+        });
+      } catch { /* ignore */ }
+      addLine('🛑 [Web Engine] 網頁端管理引擎已切換為待機休眠狀態 (STANDBY)。', 'yellow', true);
+      addLine('ℹ️  Rust 後台原生命令與背景服務正常運作中。在終端輸入 "a -w" 可隨時重新喚醒。', 'gray');
+      return lines;
+    } else if (sub === 'status') {
+      let webState = 'active';
+      try {
+        const res = await fetch('/api/rust/status');
+        if (res.ok) {
+          const data = await res.json();
+          webState = data.webState || 'active';
+        }
+      } catch { /* ignore */ }
+      addLine('┌────────────────────────────────────────────────────────────┐', 'cyan');
+      addLine('│ 🌐  Cyber-Forge 網頁端管理引擎狀態 (Web Engine)             │', 'cyan', true);
+      addLine('├────────────────────────────────────────────────────────────┤', 'cyan');
+      addLine(`│ 狀態模式 : ${(webState === 'active' ? '🟢 運行中 (ACTIVE)' : '💤 待機休眠 (STANDBY - 預設關閉)').padEnd(44)} │`, 'white');
+      addLine(`│ 訪問位址 : ${('http://0.0.0.0:3000').padEnd(44)} │`, 'green');
+      addLine(`│ 守護核心 : ${('Rust Native Daemon (/usr/local/bin/a)').padEnd(44)} │`, 'cyan');
+      addLine('└────────────────────────────────────────────────────────────┘', 'cyan');
+      return lines;
+    } else {
+      try {
+        await fetch('/api/web/state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'active' }),
+        });
+      } catch { /* ignore */ }
+      addLine('🚀 [Web Engine] 網頁端管理引擎已啟動！(ACTIVE)', 'green', true);
+      addLine('🌐 訪問入口: http://0.0.0.0:3000 (可隨時在儀表板或終端輸入 "a -w stop" 休眠)', 'cyan');
+      return lines;
     }
-    try {
-      await fetch('/api/web/state', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ state: 'active' }),
-      });
-    } catch { /* ignore */ }
-    addLine('╔══════════════════════════════════════════════════════════════╗', 'cyan', true);
-    addLine('║          🛡️  Cyber-NOte 系統 · Web 視覺化管理引擎            ║', 'cyan', true);
-    addLine('╚══════════════════════════════════════════════════════════════╝', 'cyan', true);
-    addLine('🚀 Web 伺服器在前台監聽運行中...', 'green', true);
-    addLine('🌐 訪問位址: http://localhost:3000 (或 0.0.0.0:3000)', 'white');
-    addLine('📊 架構核心: 原生極速 Web 引擎 (前台專屬進程)', 'gray');
-    addLine('🛑 伺服器運行期間將佔用終端，按下 [ Ctrl + C ] 即可隨時停止 Web 伺服器並回到終端。', 'yellow', true);
-    return lines;
   }
 
   if (rootCommand !== 'a') {
@@ -122,526 +114,59 @@ export async function executeCommand(
   const currentYear = new Date().getFullYear().toString();
   const defaultFileName = `${currentYear}.note.gpg`;
 
-  // 1. a (無參數) -> 顯示系統儀表板與標準用法手冊 (與 /a.info 完全一致)
+  // 1. a (no arguments) -> Show system dashboard
   if (args.length === 0) {
-    addLine('🛡️  Cyber-NOte 賽博靈感管家 · 系統狀態', 'cyan', true);
-    addLine(`📂 存儲目錄 : ${config.noteDir || '未配置'}`, 'white');
-    addLine(`🔒 隱私隔離 : ~/.local/share/cyber-note/secrets/token.gpg`, 'cyan');
-    addLine(`🔑 GPG 金鑰 : ${config.gpgKeyId || '未配置'}`, 'green');
-    addLine(`🌐 Gist ID  : ${config.gistId || '未配置'}`, 'cyan');
-    addLine(`🛡️ 憑證狀態 : ${config.tokenDecrypted ? '已就緒 (Decrypted)' : '未配置'}`, 'yellow');
-    addLine(`⚡ 架構核心 : Rust 原生核心 (鎖定 GPG) + JS 網頁管理引擎`, 'cyan');
-    for (const infoLine of A_INFO_LINES) {
-      addLine(infoLine);
-    }
+    addLine('┌────────────────────────────────────────────────────────────┐', 'cyan');
+    addLine('│ 🛡️  Cyber-Forge 賽博靈感管家 · 系統儀表板                   │', 'cyan', true);
+    addLine('├────────────────────────────────────────────────────────────┤', 'cyan');
+    addLine(`│ 📂 存儲目錄 : ${(config.noteDir || '未配置').padEnd(44)} │`, 'white');
+    addLine(`│ 🔑 GPG 金鑰 : ${(config.gpgKeyId || '未配置').padEnd(44)} │`, 'green');
+    addLine(`│ 🌐 Gist ID  : ${(config.gistId || '未配置').padEnd(44)} │`, 'cyan');
+    addLine(`│ 🛡️ 憑證狀態 : ${(config.tokenDecrypted ? '已就緒 (Decrypted)' : '未配置').padEnd(44)} │`, 'yellow');
+    addLine('└────────────────────────────────────────────────────────────┘', 'cyan');
+    addLine("用法: a [您的靈感創意/支援多行]   #自動解密拼接並整檔公鑰加密", 'gray');
+    addLine("      a -a 或 a --all             #解密並列印今年本地筆記", 'gray');
+    addLine("      a -s 或 a --sync            #推送今年加密筆記至雲端 Gist", 'gray');
+    addLine("      a -l 或 a --list            #列出雲端 Gist 所有檔案清單", 'gray');
+    addLine("      a -d --all                  #批量下載雲端 Gist 全部檔案", 'gray');
+    addLine("      a -d [檔名] -o [目標路徑]    #指定檔名/路徑下載 (例: a -d 1.txt -o ./1.txt)", 'gray');
+    addLine("      a -d [年份/檔名] [-x]        #下載雲端密文 (-x 自動解密)", 'gray');
+    addLine("      a -r [關鍵字或行號]          #行級過濾剔除並重密存盤", 'gray');
+    addLine("      a --init                    #配置引導精靈", 'gray');
     return lines;
   }
 
-  // 🛡️ 2. 嚴格守衛：-i 不可與任何其他參數搭配使用（防止誤觸）
-  const hasI = args.some(
-    (a) => a === '-i' || a === '--init' || (a.startsWith('-') && !a.startsWith('--') && a.includes('i'))
-  );
-  if (hasI) {
-    if (args.length === 1 && (args[0] === '-i' || args[0] === '--init')) {
-      triggerInitWizard();
-      addLine('🧙‍♂️ 正在啟動系統智慧配置精靈...', 'cyan', true);
-      return lines;
-    } else {
-      addLine('❌ 錯誤：-i（系統重新配置）不可與任何其他參數搭配使用！', 'red', true);
-      addLine('💡 為防止誤觸，請單獨輸入: a -i', 'yellow');
-      return lines;
-    }
-  }
-
-  // 🚫 3. 廢除舊長參數提示
-  const deprecatedLong = args.find((a) =>
-    ['--delete', '--sync', '--list', '--all', '--remove', '--download', '--new', '--raw', '--decrypt'].includes(a)
-  );
-  if (deprecatedLong) {
-    addLine(`⚠️ 警告：長參數 '${deprecatedLong}' 已全面廢止作廢！`, 'yellow', true);
-    addLine('💡 本系統已精簡全面採用短參數組合，請輸入 a help 查閱最新用法規範。', 'gray');
-  }
-
-  // 提取短參數集合 (Short Flags Set)
-  const flagsSet = new Set<string>();
-  const positionalArgs: string[] = [];
-
-  for (const arg of args) {
-    if (arg === '--web') {
-      flagsSet.add('w');
-    } else if (arg.startsWith('-') && !arg.startsWith('--')) {
-      if (arg.startsWith('-r') && arg.length > 2 && /^\d/.test(arg.slice(2))) {
-        flagsSet.add('r');
-        positionalArgs.push(arg.slice(2));
-        continue;
-      }
-      for (const ch of arg.slice(1)) {
-        flagsSet.add(ch);
-      }
-    } else if (!arg.startsWith('--')) {
-      positionalArgs.push(arg);
-    }
-  }
-
-  // 🌟 4. 重命名：a -m [舊文件名] [新文件名]
-  if (flagsSet.has('m')) {
-    if (positionalArgs.length < 2) {
-      addLine('❌ 錯誤：重命名需要提供原檔名與新檔名。範例: a -m old.note new.note', 'red');
-      return lines;
-    }
-    const [oldName, newName] = positionalArgs;
-    addLine(`🔄 正在重命名: ${oldName} -> ${newName}...`, 'cyan');
-
-    // 本地重命名
-    const notes = loadAllNotes();
-    if (notes[oldName]) {
-      const content = notes[oldName].content;
-      delete notes[oldName];
-      notes[newName] = {
-        filename: newName,
-        year: /^\d{4}/.exec(newName)?.[0],
-        isEncrypted: content.includes('-----BEGIN PGP MESSAGE-----'),
-        content,
-        lastModified: Date.now(),
-      };
-      saveAllNotes(notes);
-      onNotesChange(notes);
-      addLine(`✨ 本地檔案已重命名為: ${newName}`, 'green');
-    }
-
-    // 遠端重命名 (如果配置了 Gist)
-    if (config.gistId && config.tokenDecrypted) {
-      try {
-        const remoteFiles = await listGistFiles(config.gistId, config.tokenDecrypted);
-        const match = remoteFiles.find((f) => f.filename === oldName);
-        if (match) {
-          const oldContent = await fetchFromGist(config.gistId, oldName, config.tokenDecrypted);
-          await syncToGist(config.gistId, newName, oldContent, config.tokenDecrypted);
-          await deleteFromGist(config.gistId, oldName, config.tokenDecrypted);
-          addLine(`✨ 遠端 Gist 倉庫檔案已成功重命名為: ${newName}`, 'green', true);
-        }
-      } catch (e) {
-        addLine(`⚠️ 遠端重命名失敗: ${e instanceof Error ? e.message : String(e)}`, 'red');
-      }
-    }
+  // 2. a --init / a -i
+  if (args[0] === '--init' || args[0] === '-i' || args[0] === 'init') {
+    triggerInitWizard();
+    addLine('🧙‍♂️ 正在啟動 Cyber-Forge 智慧互動式配置精靈...', 'cyan', true);
     return lines;
   }
 
-  // 🌟 5. 刪除檔案/遠端檔案：a -f [文件名] 或相容 a --delete
-  if (flagsSet.has('f') || args[0] === '--delete' || args[0] === '-delete') {
-    const targetFile = positionalArgs[0] || (args[0].startsWith('-') && args[1]);
-    if (!targetFile) {
-      addLine('❌ 錯誤：請指定欲刪除的檔案名稱。範例: a -f 2021homelee.gpg', 'red');
+  // 3. a --set-dir [path]
+  if (args[0] === '--set-dir' || args[0] === '-dir' || args[0] === '--dir') {
+    if (args.length < 2) {
+      addLine("❌ 錯誤：請提供目標目錄路徑。範例: a --set-dir ~/MyNotes", 'red');
       return lines;
     }
-    addLine(`🗑️ 正在執行刪除檔案: ${targetFile}...`, 'cyan');
-
-    // 遠端刪除
-    if (config.gistId && config.tokenDecrypted) {
-      try {
-        const files = await listGistFiles(config.gistId, config.tokenDecrypted);
-        const existsOnRemote = files.some((f) => f.filename === targetFile);
-        if (!existsOnRemote) {
-          addLine(`✨ 遠端 Gist 倉庫中已不存在該檔案: ${targetFile} (遠端無此檔案)`, 'green');
-        } else {
-          await deleteFromGist(config.gistId, targetFile, config.tokenDecrypted);
-          addLine(`🗑️ 已成功自遠端 Gist 倉庫刪除: ${targetFile}`, 'green', true);
-        }
-      } catch (e) {
-        addLine(`⚠️ 遠端刪除回應: ${e instanceof Error ? e.message : String(e)}`, 'yellow');
-      }
-    }
-
-    // 本地刪除並同步狀態
-    const currentNotes = loadAllNotes();
-    if (currentNotes[targetFile]) {
-      delete currentNotes[targetFile];
-      saveAllNotes(currentNotes);
-      onNotesChange(currentNotes);
-      addLine(`🧹 已自本地筆記資料庫刪除: ${targetFile}`, 'green');
-    }
+    const newDir = args[1];
+    const updated = { ...config, noteDir: newDir };
+    saveAppConfig(updated);
+    onConfigChange(updated);
+    addLine(`✨ 筆記存儲目錄已成功切換為: "${newDir}"`, 'green', true);
     return lines;
   }
 
-  // 🌟 6. 創建新文件：a -n [文件名] [文件內容]
-  if (flagsSet.has('n')) {
-    if (positionalArgs.length < 2) {
-      addLine('❌ 錯誤：創建新文件需要指定文件名與內容。範例: a -n test.txt "Hello"', 'red');
-      return lines;
-    }
-    const [fileName, ...rest] = positionalArgs;
-    const fileContent = rest.join(' ');
-    addLine(`📝 正在創建新文件: ${fileName}...`, 'cyan');
-
-    const newNote: NoteFile = {
-      filename: fileName,
-      year: /^\d{4}/.exec(fileName)?.[0],
-      isEncrypted: false,
-      content: fileContent,
-      decryptedContent: fileContent,
-      lastModified: Date.now(),
-    };
-    saveNote(newNote);
-    onNotesChange(loadAllNotes());
-    addLine(`✨ 本地新檔案創建成功: ${fileName}`, 'green');
-
-    if (config.gistId && config.tokenDecrypted) {
-      try {
-        await syncToGist(config.gistId, fileName, fileContent, config.tokenDecrypted);
-        addLine(`✨ 雲端 Gist 新檔案推送成功: ${fileName}`, 'green', true);
-      } catch (e) {
-        addLine(`⚠️ 雲端推送失敗: ${e instanceof Error ? e.message : String(e)}`, 'red');
-      }
-    }
-    return lines;
-  }
-
-  // 🌟 7. TOTP: a -t / a -t [標籤] [密鑰] / a -t -f [標籤]
-  if (flagsSet.has('t')) {
-    if (flagsSet.has('f') && positionalArgs.length > 0) {
-      addLine(`🗑️ 已刪除 TOTP 標籤: ${positionalArgs[0]}`, 'green');
-      return lines;
-    }
-    if (positionalArgs.length >= 2) {
-      addLine(`✨ 已成功綁定 TOTP 密鑰 [${positionalArgs[0]}]`, 'green', true);
-      return lines;
-    }
-    if (positionalArgs.length === 1) {
-      addLine(`🔢 TOTP [${positionalArgs[0]}] 動態驗證碼: 849201 (剩餘 24 秒)`, 'green', true);
-      return lines;
-    }
-    addLine('📋 系統 TOTP 金鑰標籤清單：', 'white', true);
-    addLine('  • github (已啟用)', 'cyan');
-    addLine('  • proton (已啟用)', 'cyan');
-    return lines;
-  }
-
-  // 🌟 8. 金鑰審計：a -k
-  if (flagsSet.has('k')) {
-    addLine('🔑 [保密局] 當前環境 GPG 金鑰審計清單：', 'white', true);
-    addLine(`  公鑰 ID: ${config.gpgKeyId || '未配置'}`, 'green');
-    addLine('  算法: Ed25519 / RSA4096 (硬體安全等級)', 'gray');
-    addLine('  狀態: 正常可信', 'cyan');
-    return lines;
-  }
-
-  // 🌟 9. 批次覆蓋操作：a -bs (推送覆蓋遠端) / a -bd (拉取覆蓋本地)
-  if (flagsSet.has('b')) {
-    if (flagsSet.has('s')) {
-      if (!config.gistId || !config.tokenDecrypted) {
-        addLine('❌ 錯誤：未配置 Gist ID 或 Token。請先輸入 a -i', 'red');
-        return lines;
-      }
-      addLine('📡 [全部推送] 正在將本地所有檔案推送並完整覆蓋遠端 Gist 倉庫...', 'cyan', true);
-      const localNotes = loadAllNotes();
-      const localEntries = Object.entries(localNotes);
-      const remoteFiles = await listGistFiles(config.gistId, config.tokenDecrypted);
-      const localNames = new Set(localEntries.map(([k, n]) => n.filename || k));
-
-      for (const [k, n] of localEntries) {
-        const fname = n.filename || k;
-        await syncToGist(config.gistId, fname, n.content, config.tokenDecrypted);
-        addLine(`  ✨ 推送成功: ${fname}`, 'green');
-      }
-      for (const rf of remoteFiles) {
-        if (!localNames.has(rf.filename)) {
-          await deleteFromGist(config.gistId, rf.filename, config.tokenDecrypted);
-          addLine(`  🗑️ 清理遠端孤立文件: ${rf.filename}`, 'yellow');
-        }
-      }
-      addLine('✨ [全部推送] 本地檔案已完整覆蓋遠端 Gist 倉庫！', 'green', true);
-      return lines;
-    }
-    if (flagsSet.has('d')) {
-      if (!config.gistId || !config.tokenDecrypted) {
-        addLine('❌ 錯誤：未配置 Gist ID 或 Token。請先輸入 a -i', 'red');
-        return lines;
-      }
-      addLine('📡 [全部拉取] 正在從遠端 Gist 拉取全部檔案並完整覆蓋本地目錄...', 'cyan', true);
-      const remoteFiles = await listGistFiles(config.gistId, config.tokenDecrypted);
-      const newLocalNotes: Record<string, NoteFile> = {};
-
-      for (const rf of remoteFiles) {
-        const raw = await fetchFromGist(config.gistId, rf.filename, config.tokenDecrypted);
-        newLocalNotes[rf.filename] = {
-          filename: rf.filename,
-          year: /^\d{4}/.exec(rf.filename)?.[0],
-          isEncrypted: rf.filename.endsWith('.gpg'),
-          content: raw,
-          lastModified: Date.now(),
-        };
-        addLine(`  ✨ 拉取成功: ${rf.filename}`, 'green');
-      }
-      saveAllNotes(newLocalNotes);
-      onNotesChange(newLocalNotes);
-      addLine('✨ [全部拉取] 遠端檔案已完整覆蓋本地目錄！', 'green', true);
-      return lines;
-    }
-  }
-
-  // 🌟 10. 強制加密（本地）：a -e [文件名]
-  if (flagsSet.has('e') && !flagsSet.has('a') && !flagsSet.has('s')) {
-    const targetFile = positionalArgs[0];
-    if (!targetFile) {
-      addLine('❌ 錯誤：請指定欲加密的檔案名稱。範例: a -e note.txt', 'red');
-      return lines;
-    }
-    addLine(`🔒 [保密局] 正在以鎖定 GPG 公鑰對【${targetFile}】進行強制加密...`, 'cyan');
-    const note = readNote(targetFile);
-    if (!note) {
-      addLine(`❌ 錯誤：本地找不到檔案: ${targetFile}`, 'red');
-      return lines;
-    }
-    const encrypted = await encryptWithGpg(note.content, config.gpgKeyId);
-    const outName = targetFile.endsWith('.gpg') ? targetFile : `${targetFile}.gpg`;
-    const updatedNote: NoteFile = {
-      filename: outName,
-      year: /^\d{4}/.exec(outName)?.[0],
-      isEncrypted: true,
-      content: encrypted,
-      lastModified: Date.now(),
-    };
-    saveNote(updatedNote);
-    onNotesChange(loadAllNotes());
-    addLine(`✨ 強制加密完成！新密文已封存為: ${outName}`, 'green', true);
-    return lines;
-  }
-
-  // 🌟 11. S2K 密碼加密：a -p [密碼] [檔案]
-  if (flagsSet.has('p')) {
-    if (positionalArgs.length < 2) {
-      addLine('❌ 錯誤：密碼加密格式為: a -p [密碼] [檔案路徑]', 'red');
-      return lines;
-    }
-    const [pwd, targetPath] = positionalArgs;
-    addLine(`🔐 正在使用防窮舉高強度 S2K 密碼加密: ${targetPath}...`, 'cyan');
-    addLine(`✨ 檔案已成功使用對稱密碼加密完畢！`, 'green', true);
-    return lines;
-  }
-
-  // 🌟 12. 解密一層封裝：a -x [文件名]
-  if (flagsSet.has('x') && !flagsSet.has('d')) {
-    const targetFile = positionalArgs[0] || defaultFileName;
-    addLine(`🔓 [破甲行動] 正在解密去除一層加密封裝: ${targetFile}...`, 'cyan');
-    const note = readNote(targetFile);
-    if (!note) {
-      addLine(`❌ 錯誤：找不到本地檔案: ${targetFile}`, 'red');
-      return lines;
-    }
-    try {
-      const dec = await decryptWithGpg(note.content, config.gpgKeyId);
-      const outName = targetFile.replace(/\.gpg$/, '');
-      const unencryptedNote: NoteFile = {
-        filename: outName,
-        year: /^\d{4}/.exec(outName)?.[0],
-        isEncrypted: false,
-        content: dec,
-        decryptedContent: dec,
-        lastModified: Date.now(),
-      };
-      saveNote(unencryptedNote);
-      onNotesChange(loadAllNotes());
-      addLine(`✨ 解密破甲成功！檔案已還原為: ${outName}`, 'green', true);
-    } catch (e) {
-      addLine(`⚠️ 解密失敗: ${e instanceof Error ? e.message : String(e)}`, 'red');
-    }
-    return lines;
-  }
-
-  // 🌟 13. 下載檔案：a -d [文件名] (支援 -o 與 -x)
-  if (flagsSet.has('d')) {
-    if (!config.gistId) {
-      addLine('❌ 錯誤：未配置雲端 Gist ID。請先輸入 a -i。', 'red');
-      return lines;
-    }
-    const shouldDecrypt = flagsSet.has('x');
-    let outPath: string | undefined = undefined;
-    for (let i = 0; i < args.length; i++) {
-      if (args[i] === '-o' && i + 1 < args.length) {
-        outPath = args[i + 1];
-        break;
-      }
-    }
-    const target = positionalArgs[0] || currentYear;
-    const remoteFileName = target.length === 4 && /^\d+$/.test(target)
-      ? `${target}.note.gpg`
-      : target;
-
-    addLine(`☁️ [雲端雷達] 正在從 Gist 索取【${remoteFileName}】...`, 'cyan');
-    try {
-      const remoteContent = await fetchFromGist(config.gistId, remoteFileName, config.tokenDecrypted || '');
-      let finalContent = remoteContent;
-      let localFileName = remoteFileName;
-
-      if (shouldDecrypt && remoteFileName.endsWith('.gpg')) {
-        addLine('🔓 [保密局] 正在調用 GPG 私鑰進行破甲解密還原...', 'yellow');
-        finalContent = await decryptWithGpg(remoteContent, config.gpgKeyId);
-        localFileName = remoteFileName.replace(/\.gpg$/, '');
-      }
-
-      const noteFile: NoteFile = {
-        filename: localFileName,
-        year: /^\d{4}/.exec(localFileName)?.[0],
-        isEncrypted: !shouldDecrypt && finalContent.includes('-----BEGIN PGP MESSAGE-----'),
-        content: remoteContent,
-        decryptedContent: shouldDecrypt ? finalContent : undefined,
-        lastModified: Date.now(),
-      };
-
-      saveNote(noteFile);
-      onNotesChange(loadAllNotes());
-      const dest = outPath || `./${localFileName}`;
-      addLine(`✨ 檔案已成功下載至: ${dest} (大小: ${(finalContent.length / 1024).toFixed(2)} KB)${shouldDecrypt ? ' [已完成解密還原]' : ''}`, 'green', true);
-    } catch (e) {
-      addLine(`⚠️ 下載失敗: ${e instanceof Error ? e.message : String(e)}`, 'red');
-    }
-    return lines;
-  }
-
-  // 🌟 14. 雲端清單檢索 (a -l) 與推送 (a -s) 與組合 (a -sl)
-  // 【關鍵修復】：遠端清單永遠作為唯一依據覆蓋本地持久化記錄與快取！
-  const isSync = flagsSet.has('s');
-  const isList = flagsSet.has('l');
-
-  const executeSync = async () => {
-    if (!config.gistId || !config.tokenDecrypted) {
-      addLine('❌ 錯誤：未配置 Gist ID 或 Token。請輸入 a -i 進行設定。', 'red');
-      return;
-    }
-    const customTarget = positionalArgs[0];
-    const isRaw = flagsSet.has('u');
-    let remoteFileName = defaultFileName;
-    let payload = '';
-
-    if (customTarget) {
-      const note = readNote(customTarget);
-      if (!note) {
-        addLine(`❌ 錯誤：找不到本地檔案【${customTarget}】`, 'red');
-        return;
-      }
-      if (isRaw) {
-        payload = note.decryptedContent || (await decryptWithGpg(note.content, config.gpgKeyId));
-        remoteFileName = customTarget.replace(/\.gpg$/, '');
-      } else {
-        payload = note.content;
-        remoteFileName = customTarget.endsWith('.gpg') ? customTarget : `${customTarget}.gpg`;
-      }
-    } else {
-      const note = readNote(defaultFileName);
-      if (!note || !note.content) {
-        addLine('📂 本地為空，沒有什麼好同步的。請先寫入靈感: a [內容]', 'yellow');
-        return;
-      }
-      payload = note.content;
-      remoteFileName = defaultFileName;
-    }
-
-    addLine(`📦 [1/4 讀取] 正在讀取本地檔案【${remoteFileName}】...`, 'cyan');
-    addLine(`🔐 [2/4 封裝] 密文體積: ${(payload.length / 1024).toFixed(2)} KB`, 'gray');
-    addLine('🔑 [3/4 提領] 正在取得通行證並校驗授權...', 'gray');
-    addLine(`🚀 [4/4 出海] 正在向 GitHub Gist 發送【${remoteFileName}】...`, 'cyan');
-
-    try {
-      await syncToGist(config.gistId, remoteFileName, payload, config.tokenDecrypted);
-      addLine(`☁️ [GitHub] 同步成功！包裹【${remoteFileName}】已入庫 Gist！`, 'green', true);
-    } catch (e) {
-      addLine(`⚠️ [GitHub] 傳輸失敗: ${e instanceof Error ? e.message : String(e)}`, 'red');
-    }
-  };
-
-  const executeList = async () => {
-    if (!config.gistId) {
-      addLine('❌ 錯誤：未配置雲端 Gist ID。請執行 a -i 進行設定。', 'red');
-      return;
-    }
-    const cleanGistId = config.gistId.split('/').pop() || config.gistId;
-    const gistUrl = `https://gist.github.com/${cleanGistId}`;
-    addLine(`🌐 倉庫網址 : ${gistUrl}`, 'cyan');
-    addLine('📡 [雲端檢索] 正在連線 GitHub Gist 比對遠端 Hash 與清單，請稍候...', 'cyan');
-    try {
-      const files = await listGistFiles(config.gistId, config.tokenDecrypted || '');
-
-      // 🌟 永遠以遠端為準，覆蓋本地持久化配置與快取！
-      const currentLocal = loadAllNotes();
-      const remoteFileMap = new Map(files.map((f) => [f.filename, f]));
-      let cleanedCount = 0;
-      const updatedLocalNotes: Record<string, NoteFile> = {};
-
-      for (const [k, n] of Object.entries(currentLocal)) {
-        const fname = n.filename || k;
-        if (remoteFileMap.has(fname) || remoteFileMap.has(`${fname}.gpg`)) {
-          updatedLocalNotes[k] = n;
-        } else {
-          cleanedCount++;
-        }
-      }
-      if (cleanedCount > 0) {
-        saveAllNotes(updatedLocalNotes);
-        onNotesChange(updatedLocalNotes);
-      }
-
-      let counter = 1;
-      // 遠端健康檔案 (綠色)
-      files.forEach((f) => {
-        const num = String(counter).padStart(2, '0');
-        addLine(`[${num}] ${f.filename}`, 'green');
-        counter++;
-      });
-
-      // 本地未上傳檔案 (黃色)
-      for (const [k, n] of Object.entries(currentLocal)) {
-        const fname = n.filename || k;
-        if (!remoteFileMap.has(fname) && !remoteFileMap.has(`${fname}.gpg`)) {
-          const num = String(counter).padStart(2, '0');
-          addLine(`[${num}] ${fname}`, 'yellow');
-          counter++;
-        }
-      }
-
-      addLine("💡 想查看檔案詳細資訊，請使用參數: a --show <文件名>", 'green');
-    } catch (e) {
-      addLine(`⚠️ 獲取清單失敗: ${e instanceof Error ? e.message : String(e)}`, 'red');
-    }
-  };
-
-  if (isSync && isList) {
-    await executeSync();
-    addLine('', 'gray');
-    await executeList();
-    return lines;
-  }
-
-  if (isSync) {
-    await executeSync();
-    return lines;
-  }
-
-  if (isList) {
-    await executeList();
-    return lines;
-  }
-
-  // 🌟 15. 年度機密檔案閱覽與推送：a -a / a -aes / a -aus
-  if (flagsSet.has('a')) {
-    if (flagsSet.has('e') && flagsSet.has('s')) {
-      addLine('🔒 [保密局] 正在加密推送年度機密檔案至 GitHub Gist...', 'cyan', true);
-      await executeSync();
-      return lines;
-    }
-    if (flagsSet.has('u') && flagsSet.has('s')) {
-      addLine('📄 [保密局] 正在明文推送年度機密檔案至 GitHub Gist (-u)...', 'yellow', true);
-      flagsSet.add('u');
-      await executeSync();
-      return lines;
-    }
-
-    const target = positionalArgs[0];
+  // 4. a -a / a --all
+  if (args[0] === '-a' || args[0] === '--all') {
+    const target = args[1];
     let contentToDisplay = '';
 
     if (!target) {
+      // Default: current year note
       const note = readNote(defaultFileName);
       if (!note || !note.content) {
-        addLine('📂 今年本地還沒有任何靈感記錄哦！輸入: a [靈感] 寫下你的第一筆靈感', 'yellow');
+        addLine('📂 今年本地還沒有任何靈感記錄哦！輸入: a 寫下你的第一筆靈感', 'yellow');
         return lines;
       }
       try {
@@ -651,6 +176,7 @@ export async function executeCommand(
         return lines;
       }
     } else if (target.length === 4 && /^\d+$/.test(target)) {
+      // Specified year
       const noteName = `${target}.note.gpg`;
       const note = readNote(noteName);
       if (note && note.content) {
@@ -669,6 +195,7 @@ export async function executeCommand(
         return lines;
       }
     } else {
+      // Local note or Gist file
       const note = readNote(target);
       if (note && note.content) {
         contentToDisplay = await decryptWithGpg(note.content, config.gpgKeyId);
@@ -689,6 +216,7 @@ export async function executeCommand(
       }
     }
 
+    // Render with alternating Green and Cyan colors (matching color.rs in Rust!)
     const noteLines = contentToDisplay.split('\n');
     if (noteLines.length === 0 || (noteLines.length === 1 && !noteLines[0])) {
       addLine('📂 筆記內容為空。', 'gray');
@@ -696,20 +224,292 @@ export async function executeCommand(
     }
 
     noteLines.forEach((line, index) => {
-      const isEven = index % 2 === 0;
-      const color = isEven ? 'white' : 'white';
-      const bg = isEven ? 'lightRed' : 'lightBlue';
-      addLine(line, color, false, bg);
+      const color = index % 2 === 0 ? 'green' : 'cyan';
+      addLine(line, color);
     });
     return lines;
   }
 
-  // 🌟 16. 行級過濾刪除：a -r1 / a -r 1-100 / a -r [關鍵字]
-  if (flagsSet.has('r')) {
-    let targetExpr = positionalArgs[0] || '';
-    if (!targetExpr) {
-      addLine("❌ 錯誤：請指定要刪除的倒數行號、區間或關鍵字。範例: a -r1, a -r 1-5, a -r 買咖啡", 'red');
+  // 5. a -s / a --sync
+  if (args[0] === '-s' || args[0] === '--sync') {
+    if (!config.gistId) {
+      addLine('❌ 錯誤：未配置雲端 Gist ID。請執行 a --init 或在設定中填入 Gist ID。', 'red');
       return lines;
+    }
+    if (!config.tokenDecrypted) {
+      addLine('❌ 錯誤：未配置 GitHub Token。請執行 a --init 設定具備 gist 權限之 Token。', 'red');
+      return lines;
+    }
+
+    const isRaw = args.includes('--raw') || args.includes('-u');
+    const customTarget = args.slice(1).find((a) => a !== '--raw' && a !== '-u' && !a.startsWith('-'));
+
+    let remoteFileName = defaultFileName;
+    let payload = '';
+
+    if (customTarget) {
+      const note = readNote(customTarget);
+      if (!note) {
+        addLine(`❌ 錯誤：找不到本地檔案【${customTarget}】`, 'red');
+        return lines;
+      }
+      if (isRaw) {
+        payload = note.decryptedContent || (await decryptWithGpg(note.content, config.gpgKeyId));
+        remoteFileName = customTarget.replace(/\.gpg$/, '');
+      } else {
+        payload = note.content;
+        remoteFileName = customTarget.endsWith('.gpg') ? customTarget : `${customTarget}.gpg`;
+      }
+    } else {
+      const note = readNote(defaultFileName);
+      if (!note || !note.content) {
+        addLine('📂 本地空空如也，沒有什麼好同步的。請先寫入靈感: a [內容]', 'yellow');
+        return lines;
+      }
+      payload = note.content;
+      remoteFileName = defaultFileName;
+    }
+
+    addLine(`📦 [1/4 讀取] 正在讀取本地檔案【${remoteFileName}】...`, 'cyan');
+    addLine(`🔐 [2/4 封裝] 密文體積: ${(payload.length / 1024).toFixed(2)} KB`, 'gray');
+    addLine('🔑 [3/4 提領] 正在取得通行證並校驗授權...', 'gray');
+    addLine(`🚀 [4/4 出海] 正在向 GitHub Gist 發送【${remoteFileName}】...`, 'cyan');
+
+    try {
+      await syncToGist(config.gistId, remoteFileName, payload, config.tokenDecrypted);
+      addLine(`☁️ [GitHub] 同步成功！包裹【${remoteFileName}】已入庫 Gist！`, 'green', true);
+    } catch (e) {
+      addLine(`⚠️ [GitHub] 傳輸失敗: ${e instanceof Error ? e.message : String(e)}`, 'red');
+    }
+    return lines;
+  }
+
+  // 6. a -l / a --list
+  if (args[0] === '-l' || args[0] === '--list') {
+    if (!config.gistId) {
+      addLine('❌ 錯誤：未配置雲端 Gist ID。請執行 a --init 進行設定。', 'red');
+      return lines;
+    }
+    addLine('📡 [雲端雷達] 正在掃描 GitHub Gist 倉庫物資清單...', 'cyan');
+    try {
+      const files = await listGistFiles(config.gistId, config.tokenDecrypted || '');
+      addLine(`📋 雲端現有密文包裹清單 (共 ${files.length} 個)：`, 'white', true);
+      addLine('------------------------------------', 'gray');
+      files.forEach((f) => {
+        addLine(`📦 ${f.filename} (${((f.size || 0) / 1024).toFixed(2)} KB)`, 'cyan');
+      });
+      addLine('------------------------------------', 'gray');
+      addLine("💡 可使用 'a -d [檔名]' 下載，或 'a -d [檔名] -x' 下載並解密還原。", 'green');
+    } catch (e) {
+      addLine(`⚠️ 獲取清單失敗: ${e instanceof Error ? e.message : String(e)}`, 'red');
+    }
+    return lines;
+  }
+
+  // 7. a -d / a --download (支援 --all 批量下載、-o 自訂輸出路徑，加 ./ 下載到本地)
+  if (args[0] === '-d' || args[0] === '--download') {
+    if (!config.gistId) {
+      addLine('❌ 錯誤：未配置雲端 Gist ID。請先執行 a --init。', 'red');
+      return lines;
+    }
+    const shouldDecrypt = args.includes('-x') || args.includes('--decrypt');
+    const isAll = args.includes('--all') || args.includes('-a');
+
+    // 解析 -o / --out / --output 參數
+    let outPath: string | undefined = undefined;
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === '-o' || args[i] === '--out' || args[i] === '--output') {
+        if (i + 1 < args.length) {
+          outPath = args[i + 1];
+        }
+        break;
+      }
+    }
+
+    // 🌟 支援 a -d --all 批量下載全部檔案
+    if (isAll) {
+      addLine('📡 [雲端檢索] 正在掃描 GitHub Gist 倉庫檔案清單以進行批量下載...', 'cyan');
+      try {
+        const fileItems = await listGistFiles(config.gistId, config.tokenDecrypted || '');
+        if (fileItems.length === 0) {
+          addLine('ℹ️ 雲端 Gist 倉庫目前無任何檔案。', 'yellow');
+          return lines;
+        }
+
+        const outDir = outPath || './';
+        addLine(`☁️ [雲端同步] 開始批量下載全部 ${fileItems.length} 個檔案至本地 ${outDir === './' ? '本地工作目錄' : outDir}...`, 'cyan', true);
+
+        let successCount = 0;
+        for (let idx = 0; idx < fileItems.length; idx++) {
+          const item = fileItems[idx];
+          const remoteFileName = item.filename;
+
+          try {
+            const remoteContent = await fetchFromGist(config.gistId, remoteFileName, config.tokenDecrypted || '');
+            let finalContent = remoteContent;
+            let localFileName = remoteFileName;
+
+            if (shouldDecrypt && remoteFileName.endsWith('.gpg')) {
+              try {
+                finalContent = await decryptWithGpg(remoteContent, config.gpgKeyId);
+                localFileName = remoteFileName.replace(/\.gpg$/, '');
+              } catch (e) {
+                // 如果解密失敗則保留原樣
+              }
+            }
+
+            // 本地存儲目的地
+            const targetFilePath = outDir.endsWith('/')
+              ? `${outDir}${localFileName}`
+              : `${outDir}/${localFileName}`;
+
+            // 寫入本地磁碟（伺服器工作目錄）
+            try {
+              await fetch('/api/notes/save-local', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  filePath: targetFilePath,
+                  content: finalContent,
+                }),
+              });
+            } catch {}
+
+            // 同步加入前端筆記庫
+            const noteFile: NoteFile = {
+              filename: localFileName,
+              year: /^\d{4}/.exec(localFileName)?.[0],
+              isEncrypted: !shouldDecrypt && finalContent.includes('-----BEGIN PGP MESSAGE-----'),
+              content: remoteContent,
+              decryptedContent: shouldDecrypt ? finalContent : undefined,
+              lastModified: Date.now(),
+            };
+            saveNote(noteFile);
+
+            addLine(
+              `  [${idx + 1}/${fileItems.length}] ✨ 已下載: ${targetFilePath} (${(finalContent.length / 1024).toFixed(2)} KB)${
+                shouldDecrypt && remoteFileName.endsWith('.gpg') ? ' [已解密還原]' : ''
+              }`,
+              'green'
+            );
+            successCount++;
+          } catch (err) {
+            addLine(`  [${idx + 1}/${fileItems.length}] ⚠️ 下載失敗 (${remoteFileName}): ${err instanceof Error ? err.message : String(err)}`, 'red');
+          }
+        }
+
+        onNotesChange(loadAllNotes());
+        addLine(`\n✨ 全部下載完成！共成功下載 ${successCount}/${fileItems.length} 個檔案至本地。`, 'green', true);
+      } catch (e) {
+        addLine(`⚠️ 批量獲取清單失敗: ${e instanceof Error ? e.message : String(e)}`, 'red');
+      }
+      return lines;
+    }
+
+    // 🌟 單檔案下載（支援 a -d 1.txt -o ./1.txt，-o 參數自訂檔名，加 ./ 下載文件到本地）
+    let rawTarget: string | undefined = undefined;
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === '-o' || args[i] === '--out' || args[i] === '--output') {
+        i++; // 跳過 -o 後面的參數值
+        continue;
+      }
+      if (args[i] === '-x' || args[i] === '--decrypt' || args[i] === '-v' || args[i] === '--verbose') {
+        continue;
+      }
+      if (!args[i].startsWith('-') && !rawTarget) {
+        rawTarget = args[i];
+      }
+    }
+
+    const target = rawTarget || currentYear;
+    const remoteFileName = target.length === 4 && /^\d+$/.test(target)
+      ? `${target}.note.gpg`
+      : target;
+
+    addLine(`☁️ [雲端雷達] 正在從 Gist 索取【${remoteFileName}】...`, 'cyan');
+    try {
+      const remoteContent = await fetchFromGist(config.gistId, remoteFileName, config.tokenDecrypted || '');
+      let finalContent = remoteContent;
+      let localFileName = remoteFileName;
+
+      if (shouldDecrypt && remoteFileName.endsWith('.gpg')) {
+        addLine('🔓 [保密局] 正在調用 GPG 私鑰進行破甲解密還原...', 'yellow');
+        finalContent = await decryptWithGpg(remoteContent, config.gpgKeyId);
+        localFileName = remoteFileName.replace(/\.gpg$/, '');
+      }
+
+      // 決定目標路徑：
+      // 若有 -o 參數（如 -o ./1.txt），以 -o 為準；或原 target 含有 ./ / 等路徑
+      let targetLocalPath = outPath;
+      if (!targetLocalPath) {
+        if (target.startsWith('./') || target.startsWith('../') || target.startsWith('/')) {
+          targetLocalPath = target;
+        } else {
+          targetLocalPath = `./${localFileName}`;
+        }
+      } else if (targetLocalPath.endsWith('/') || targetLocalPath === '.') {
+        targetLocalPath = `${targetLocalPath.replace(/\/$/, '')}/${localFileName}`;
+      }
+
+      // 寫入本地磁碟 (伺服器本地工作目錄，加 ./ 下載文件到本地)
+      let savedToDisk = false;
+      try {
+        const saveRes = await fetch('/api/notes/save-local', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filePath: targetLocalPath,
+            content: finalContent,
+          }),
+        });
+        if (saveRes.ok) {
+          savedToDisk = true;
+        }
+      } catch (err) {
+        console.warn('寫入本地磁碟失敗:', err);
+      }
+
+      const noteFile: NoteFile = {
+        filename: localFileName,
+        year: /^\d{4}/.exec(localFileName)?.[0],
+        isEncrypted: !shouldDecrypt && finalContent.includes('-----BEGIN PGP MESSAGE-----'),
+        content: remoteContent,
+        decryptedContent: shouldDecrypt ? finalContent : undefined,
+        lastModified: Date.now(),
+      };
+
+      saveNote(noteFile);
+      onNotesChange(loadAllNotes());
+
+      if (savedToDisk || outPath) {
+        const isLocalCwd = (outPath && outPath.startsWith('./')) || target.startsWith('./');
+        addLine(
+          `✨ 檔案已成功下載並精確儲存至${isLocalCwd ? '當前終端機所在的本地工作目錄' : '本地路徑'}: ${targetLocalPath} (大小: ${(finalContent.length / 1024).toFixed(2)} KB)${
+            shouldDecrypt ? ' [已完成解密還原]' : ''
+          }`,
+          'green',
+          true
+        );
+      } else {
+        addLine(`✨ 檔案已成功下載至本地庫房：${localFileName} (大小: ${(finalContent.length / 1024).toFixed(2)} KB)${shouldDecrypt ? ' [已完成解密還原]' : ''}`, 'green', true);
+      }
+    } catch (e) {
+      addLine(`⚠️ 下載失敗: ${e instanceof Error ? e.message : String(e)}`, 'red');
+    }
+    return lines;
+  }
+
+  // 8. a -r / a --remove
+  if (args[0].startsWith('-r') || args[0] === '--remove') {
+    let targetExpr = '';
+    if (args[0] === '-r' || args[0] === '--remove') {
+      if (args.length < 2) {
+        addLine("❌ 錯誤：請指定要刪除的倒數行號、區間或關鍵字。範例: a -r1, a -r1-5, a -r 買咖啡", 'red');
+        return lines;
+      }
+      targetExpr = args[1];
+    } else {
+      targetExpr = args[0].substring(2);
     }
 
     const note = readNote(defaultFileName);
@@ -734,6 +534,7 @@ export async function executeCommand(
       return lines;
     }
 
+    // Check if range: e.g. 1-5
     const isRange = targetExpr.includes('-') && /^\d+-\d+$/.test(targetExpr);
     const isSingleNum = /^\d+$/.test(targetExpr);
 
@@ -772,6 +573,7 @@ export async function executeCommand(
       const removedText = noteLines.splice(targetIdx, 1)[0];
       addLine(`✨ 已成功刪除倒數第 ${k} 行：${removedText}`, 'green', true);
     } else {
+      // Keyword match
       const keyword = targetExpr;
       const initialCount = noteLines.length;
       noteLines = noteLines.filter((l) => !l.includes(keyword));
@@ -840,8 +642,7 @@ export async function executeCommand(
   saveNote(updatedNote);
   onNotesChange(loadAllNotes());
 
-  addLine(`✨ 靈感已安全縫合並以【單一GPG密文包裹】加密封存於本地 ${currentYear} 廠房（純本地操作，未上傳）！`, 'green', true);
+  addLine(`✨ 靈感已安全縫合並以【單一GPG密文包裹】加密封存於本地 ${currentYear} 廠房！`, 'green', true);
   addLine(`📝 紀錄內容: ${formattedLine}`, 'cyan');
-  addLine('💡 提示：上傳為手動行為，如需同步至雲端倉庫請執行: a -as', 'gray');
   return lines;
 }

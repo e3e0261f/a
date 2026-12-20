@@ -3,7 +3,6 @@
 // 核心架構：嚴格鎖定 GPG 金鑰隔離體系（嚴禁 SSH 金鑰混用）、多層巢狀加密封裝、高迭代 S2K 防窮舉加固與金鑰歸檔簿審計。
 
 use chrono::Local;
-use comfy_table::{presets::NOTHING, Cell, Color, Table};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -16,11 +15,10 @@ use a::encrypt::{
     encrypt_with_gpg, validate_gpg_key_not_ssh, DEFAULT_S2K_COUNT,
 };
 use a::gist::{
-    atomic_replace_gist_file, delete_gist_file,
+    atomic_replace_gist_file, create_clean_slate_gist, delete_gist, delete_gist_file,
     fetch_from_gist, list_gist_files, sync_to_gist,
 };
-use a::ledger::{compute_sha256, record_ledger_entry};
-use a::totp::handle_totp_command;
+use a::ledger::{compute_sha256, print_ledger_table, record_ledger_entry};
 use a::{
     color::{paint_line, TerminalColor},
     storage::{read_note, write_encrypted_note},
@@ -46,7 +44,9 @@ fn prompt_input(prompt: &str, default: Option<&str>) -> String {
 
 // 🛡️ 系統初始化配置精靈 (嚴格 GPG 鎖定)
 fn run_init_wizard() {
-    println!("\n🛡️  Cyber-NOte 機密系統 · 基礎配置與金鑰鎖定");
+    println!("\n╔══════════════════════════════════════════════════════════════╗");
+    println!("║       🛡️  Cyber-NOte 機密系統 · 基礎配置與金鑰鎖定         ║");
+    println!("╚══════════════════════════════════════════════════════════════╝");
     println!("提示: 直接按下 Enter 可保留括號中的 [現有配置/預設值]。\n");
 
     let current_dir = GameConfig::get_note_dir();
@@ -85,12 +85,9 @@ fn run_init_wizard() {
 
         match validate_gpg_key_not_ssh(&key_id) {
             Ok(_) => {
-                let share_key = GameConfig::get_app_config_dir().join("key_id");
-                let _ = fs::write(&share_key, &key_id);
-                let mut unified = GameConfig::read_unified_config();
-                unified.key_id = Some(key_id.clone());
-                let _ = GameConfig::write_unified_config(&unified);
-                println!("  ↳ 🔑 GPG 金鑰已鎖定並存檔: {:?}", share_key);
+                let key_file = note_dir.join("key_id");
+                let _ = fs::write(&key_file, &key_id);
+                println!("  ↳ 🔑 GPG 金鑰已鎖定並存檔: {:?}", key_file);
                 break;
             }
             Err(err_msg) => {
@@ -111,14 +108,11 @@ fn run_init_wizard() {
     let raw_gist = prompt_input("請輸入 Gist ID 或 URL", gist_prompt_default);
     let clean_gist_id = GameConfig::extract_clean_id(&raw_gist);
     if !clean_gist_id.is_empty() {
-        let share_gist = GameConfig::get_app_config_dir().join("gist_id");
-        let _ = fs::write(&share_gist, &clean_gist_id);
-        let mut unified = GameConfig::read_unified_config();
-        unified.gist_id = Some(clean_gist_id.clone());
-        let _ = GameConfig::write_unified_config(&unified);
+        let gist_file = note_dir.join("gist_id");
+        let _ = fs::write(&gist_file, &clean_gist_id);
         println!(
             "  ↳ 🌐 Gist ID [{}] 已存檔: {:?}",
-            clean_gist_id, share_gist
+            clean_gist_id, gist_file
         );
     }
 
@@ -126,7 +120,8 @@ fn run_init_wizard() {
     println!("\n--- [步驟 3/3: GitHub 存取憑證封裝與隱私隔離] ---");
     let secrets_dir = GameConfig::get_secrets_dir();
     let secret_token_file = secrets_dir.join("token.gpg");
-    let has_token = secret_token_file.exists();
+    let legacy_token_file = note_dir.join("token.gpg");
+    let has_token = secret_token_file.exists() || legacy_token_file.exists();
     let token_default = if has_token {
         Some("保留現有加密憑證")
     } else {
@@ -145,13 +140,15 @@ fn run_init_wizard() {
             io::stdout().flush().unwrap();
             match encrypt_with_gpg(token_input.as_bytes(), &active_key) {
                 Ok(encrypted_token) => {
-                    // 寫入隔離目錄 (~/.local/share/cyber-note/secrets/token.gpg)
+                    // 寫入隔離目錄 (~/.config/cyber-note/secrets/token.gpg)
                     if fs::write(&secret_token_file, encrypted_token.as_bytes()).is_ok() {
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
                             let _ = fs::set_permissions(&secret_token_file, fs::Permissions::from_mode(0o600));
                         }
+                        // 亦備份一份至 note_dir 維持舊工具相容
+                        let _ = fs::write(&legacy_token_file, encrypted_token.as_bytes());
 
                         println!(" [成功]");
                         let _ = record_ledger_entry(
@@ -217,7 +214,7 @@ fn get_github_token(verbose: bool) -> Result<String, String> {
 
     let encrypted_token = fs::read_to_string(&token_path).map_err(|e| {
         format!(
-            "無法讀取加密 Token 檔 ({:?}): 請先執行 'a -i' 配置 (錯誤: {})",
+            "無法讀取加密 Token 檔 ({:?}): 請先執行 'a --init' 配置 (錯誤: {})",
             token_path, e
         )
     })?;
@@ -251,17 +248,18 @@ fn print_content_colored(raw_content: &str) {
 
     for (index, line) in printable_content.lines().enumerate() {
         if index % 2 == 0 {
-            paint_line(line, TerminalColor::LightRedBg);
+            paint_line(line, TerminalColor::Green);
         } else {
-            paint_line(line, TerminalColor::LightBlueBg);
+            paint_line(line, TerminalColor::Cyan);
         }
     }
 }
 
 // 📚 Web 管理引擎核心依賴科普與安裝指引
-#[allow(dead_code)]
 fn print_web_dependencies_guide(missing_tsx: bool, missing_express: bool) {
-    println!("\n📚 Web 安全管理引擎 · 核心依賴科普與安裝指引");
+    println!("\n╔══════════════════════════════════════════════════════════════════════╗");
+    println!("║         📚 Web 安全管理引擎 · 核心依賴科普與安裝指引                 ║");
+    println!("╚══════════════════════════════════════════════════════════════════════╝");
     println!("❌ 無法啟動 Web 管理介面：檢測到系統尚未安裝或缺少關鍵運行時依賴！\n");
     if missing_tsx {
         println!("  ⚠️  缺少關鍵模組: tsx (TypeScript Execute 引擎)");
@@ -289,488 +287,95 @@ fn print_web_dependencies_guide(missing_tsx: bool, missing_express: bool) {
     println!("   Rust 原生 CLI 模式 (a -p 加密, a -x 解密, a -u 同步, a -k 歸檔簿)！\n");
 }
 
-// 🚀 創建新檔案：a --new [文件名] [文件內容] (若無 -s 則在本地創建，有 -s 才上傳遠端)
-fn handle_new_repo_command(args: &[String], verbose: bool) {
-    let mut out_dir_opt: Option<String> = None;
-    let mut positional_args = Vec::new();
-    let mut i = 1;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "-o" || arg == "--out" || arg == "--output" {
-            if i + 1 < args.len() && !args[i + 1].starts_with('-') {
-                out_dir_opt = Some(args[i + 1].clone());
-                i += 2;
-                continue;
-            } else {
-                out_dir_opt = Some(".".to_string());
-                i += 1;
-                continue;
-            }
-        }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        positional_args.push(arg);
-        i += 1;
-    }
+// 🚀 完全刪除/抹除倉庫修改歷史記錄：創建全新 Gist 倉庫並遷移
+fn handle_migrate_repo_command(args: &[String], verbose: bool) {
+    println!("\n╔══════════════════════════════════════════════════════════════╗");
+    println!("║       🚀 Cyber-NOte · 無痕抹除歷史與新倉庫無縫遷移           ║");
+    println!("╚══════════════════════════════════════════════════════════════╝");
+    println!("⚠️  【安全審查說明】");
+    println!("   GitHub Gist 會保留每一次編輯修訂的完整歷史紀錄。");
+    println!("   若要徹底銷毀、抹除以往所有版本的修訂歷史，必須建立全新 Gist，");
+    println!("   將本地所有機密文檔遷移後，重定向本地倉庫 ID 並銷毀舊倉庫！\n");
 
-    if positional_args.is_empty() {
-        println!("❌ 錯誤：請指定檔案名稱。範例: a --new 123 321");
-        return;
-    }
+    let delete_old = args.iter().any(|a| a == "--delete-old" || a == "-d");
 
-    let filename = positional_args[0];
-    let content = if positional_args.len() > 1 {
-        positional_args[1..].iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
-    } else {
-        "\n".to_string()
-    };
-
-    let sync = args.iter().any(|a| a == "-s" || a == "--sync" || a == "-u" || a == "--upload");
-
-    let target_dir = if let Some(ref dir_str) = out_dir_opt {
-        PathBuf::from(dir_str)
-    } else {
-        GameConfig::get_note_dir()
-    };
-
-    if !sync {
-        let _ = fs::create_dir_all(&target_dir);
-        let file_path = target_dir.join(filename);
-
-        if file_path.exists() {
-            println!("❌ 錯誤：檔案已存在 -> {:?}", file_path);
-            return;
-        }
-
-        match fs::write(&file_path, content.as_bytes()) {
-            Ok(_) => println!("✨ 成功創建檔案: {:?}", file_path),
-            Err(e) => println!("❌ 寫入檔案失敗: {}", e),
-        }
-    } else {
-        let token = match get_github_token(verbose) {
-            Ok(t) => t,
-            Err(e) => {
-                println!("❌ 無法取得 GitHub Token: {}", e);
-                println!("💡 請先執行 'a -i' 配置並封裝 GPG 憑證。");
-                return;
-            }
-        };
-
-        println!("🚀 正在向雲端 Gist 創建並寫入檔案: {}...", filename);
-        match sync_to_gist(&content, filename, &token, verbose) {
-            Ok(_) => println!("✨ 成功在雲端 Gist 創建並寫入檔案: {}", filename),
-            Err(e) => println!("❌ 創建新檔案失敗: {}", e),
-        }
-    }
-}
-
-// 🗑️ 刪除檔案/遠端檔案：a -f [文件名]
-fn handle_delete_repo_command(args: &[String], verbose: bool) {
-    let targets: Vec<&String> = args.iter().skip(1).filter(|a| !a.starts_with('-')).collect();
-
-    if targets.is_empty() {
-        println!("❌ 錯誤：請指定欲刪除的檔案名稱或編號。範例: a -f 1 或 a -f file1.txt");
-        return;
-    }
-
-    let note_dir = GameConfig::get_note_dir();
-
-    let token_opt = get_github_token(verbose).ok();
-    let files = if let Some(ref token) = token_opt {
-        list_gist_files(token, verbose).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let mut unified_cfg = GameConfig::read_unified_config();
-    let mut cached_files = unified_cfg.cached_remote_files.clone().unwrap_or_else(|| files.clone());
-
-    for target in targets {
-        let mut filename_to_delete = target.to_string();
-        if !files.contains(&filename_to_delete) {
-            if let Ok(idx) = target.parse::<usize>() {
-                if idx > 0 && idx <= files.len() {
-                    filename_to_delete = files[idx - 1].clone();
-                }
-            }
-        }
-
-        // 1. 刪除本地檔案（如果存在）
-        let local_file = note_dir.join(&filename_to_delete);
-        if local_file.exists() {
-            match fs::remove_file(&local_file) {
-                Ok(_) => println!("🗑️ 已成功刪除本地檔案: {:?}", local_file),
-                Err(e) => println!("⚠️ 刪除本地檔案失敗: {}", e),
-            }
-        }
-
-        // 2. 刪除遠端 Gist 檔案（如果有 Token 且遠端存在）
-        if let Some(ref token) = token_opt {
-            if files.contains(&filename_to_delete) {
-                println!("🗑️ 正在向雲端 Gist 請求刪除檔案: {}...", filename_to_delete);
-                match delete_gist_file(&filename_to_delete, token, verbose) {
-                    Ok(_) => {
-                        println!("🗑️ 已成功自遠端 Gist 刪除檔案: {}", filename_to_delete);
-                    }
-                    Err(e) => {
-                        if e.contains("422") || e.contains("404") || e.contains("missing_field") {
-                            println!("ℹ️ 遠端 Gist 倉庫已無此檔案 ({}，狀態已對齊)。", filename_to_delete);
-                        } else {
-                            println!("❌ 刪除遠端檔案失敗 ({}): {}", filename_to_delete, e);
-                        }
-                    }
-                }
-            } else {
-                println!("✨ 遠端 Gist 倉庫中已無此檔案: {} (確認已自雲端移除)", filename_to_delete);
-            }
-        }
-
-        // 3. 清理審計簿與快取
-        let _ = a::ledger::remove_ledger_entry(&filename_to_delete);
-        cached_files.retain(|f| f != &filename_to_delete);
-        println!("  ↳ 🧹 已同步清除本地審計簿與快取中關於「{}」的記錄。", filename_to_delete);
-    }
-
-    unified_cfg.cached_remote_files = Some(cached_files);
-    let _ = GameConfig::write_unified_config(&unified_cfg);
-}
-
-// 🏷️ 重命名檔案：a -m [文件名] [新文件名]
-fn handle_rename_command(args: &[String], verbose: bool) {
-    let non_flags: Vec<String> = args.iter().skip(1).filter(|a| !a.starts_with('-')).cloned().collect();
-    if non_flags.len() < 2 {
-        println!("❌ 錯誤：請提供欲更名的檔案名稱與新名稱。");
-        println!("💡 範例: a -m 舊檔名 新檔名 (例: a -m note.txt note_backup.txt)");
-        return;
-    }
-    let old_name = &non_flags[0];
-    let new_name = &non_flags[1];
-
-    let note_dir = GameConfig::get_note_dir();
-    let old_local_path = note_dir.join(old_name);
-    let new_local_path = note_dir.join(new_name);
-
-    let mut renamed_local = false;
-    if old_local_path.exists() {
-        match fs::rename(&old_local_path, &new_local_path) {
-            Ok(_) => {
-                renamed_local = true;
-                println!("✨ 本地檔案重命名成功: {} -> {}", old_name, new_name);
-            }
-            Err(e) => {
-                println!("⚠️ 本地檔案重命名失敗: {}", e);
-            }
-        }
-    }
-
-    // 嘗試雲端 Gist 重命名
-    if let Ok(token) = get_github_token(verbose) {
-        if let Ok(remote_files) = list_gist_files(&token, verbose) {
-            if remote_files.contains(old_name) {
-                match a::gist::rename_gist_file(old_name, new_name, &token, verbose) {
-                    Ok(_) => {
-                        println!("✨ 雲端 Gist 檔案重命名成功: {} -> {}", old_name, new_name);
-                    }
-                    Err(e) => {
-                        println!("⚠️ 雲端 Gist 檔案重命名失敗: {}", e);
-                    }
-                }
-            }
-        }
-    }
-
-    // 更新審計簿
-    let _ = a::ledger::rename_ledger_entry(old_name, new_name);
-
-    // 更新本地快取
-    let mut unified_cfg = GameConfig::read_unified_config();
-    if let Some(ref mut cached) = unified_cfg.cached_remote_files {
-        for item in cached.iter_mut() {
-            if item == old_name {
-                *item = new_name.clone();
-            }
-        }
-        let _ = GameConfig::write_unified_config(&unified_cfg);
-    }
-
-    if !renamed_local {
-        println!("ℹ️ 若為純雲端檔案，已送出遠端重命名請求並同步更新本地記錄。");
-    }
-}
-
-// 🛡️ 檢視單一檔案詳細鑑識資訊 (a --show <文件名>)
-#[allow(dead_code)]
-fn handle_show_command(args: &[String], verbose: bool) {
-    let target_file = args.iter().skip(1).find(|&a| a != "--show" && !a.starts_with('-')).cloned();
-    let filename = match target_file {
-        Some(f) => f,
-        None => {
-            println!("❌ 錯誤：請指定欲檢視的檔案名稱。範例: a --show 2021homelee.gpg");
-            return;
-        }
-    };
-
-    let note_dir = GameConfig::get_note_dir();
-    let ledger = a::ledger::load_ledger();
-    let token = get_github_token(verbose).ok();
-
-    let mut remote_size = 0u64;
-    let mut in_cloud = false;
-    if let Some(ref t) = token {
-        if let Ok(details) = a::gist::list_gist_files_with_details(t, false) {
-            for d in details {
-                if d.filename == filename {
-                    remote_size = d.size;
-                    in_cloud = true;
-                }
-            }
-        }
-    }
-
-    let local_path = note_dir.join(&filename);
-    let local_exists = local_path.exists();
-    let entry_opt = ledger.records.iter().find(|r| r.file_name == filename);
-
-    let is_gpg = filename.ends_with(".gpg");
-    let key_id = entry_opt.map(|e| e.key_id.clone()).unwrap_or_else(|| if is_gpg { "未知".to_string() } else { "-".to_string() });
-    let cipher_mode = entry_opt.map(|e| e.cipher_mode.clone()).unwrap_or_else(|| if is_gpg { "GPG_ENCRYPTED".to_string() } else { "PLAINTEXT".to_string() });
-    let layer = entry_opt.map(|e| e.layer).unwrap_or_else(|| if is_gpg { 1 } else { 0 });
-    let notes = entry_opt.map(|e| e.notes.clone()).unwrap_or_else(|| "無審計備註".to_string());
-
-    let bytes_size = if local_exists {
-        fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0)
-    } else {
-        remote_size
-    };
-
-    let cloud_status = if in_cloud || entry_opt.is_some() { "🌐 雲端已備份" } else { "❌ 僅本地存在" };
-    let status_str = if !is_gpg { "📄 明文" } else { "🛡️ GPG/RSA" };
-
-    let mut table = Table::new();
-    table.load_preset(NOTHING);
-    table.add_row(vec![Cell::new("檔案名稱 :").fg(Color::Cyan), Cell::new(&filename)]);
-    table.add_row(vec![Cell::new("檔案狀態 :").fg(Color::Cyan), Cell::new(status_str)]);
-    table.add_row(vec![Cell::new("雲端備份 :").fg(Color::Cyan), Cell::new(cloud_status)]);
-    table.add_row(vec![Cell::new("金鑰短碼 :").fg(Color::Cyan), Cell::new(key_id)]);
-    table.add_row(vec![Cell::new("加密體系 :").fg(Color::Cyan), Cell::new(cipher_mode)]);
-    table.add_row(vec![Cell::new("封裝層級 :").fg(Color::Cyan), Cell::new(format!("第 {} 層", layer))]);
-    table.add_row(vec![Cell::new("檔案大小 :").fg(Color::Cyan), Cell::new(format!("{} Bytes", bytes_size))]);
-    table.add_row(vec![Cell::new("審計備註 :").fg(Color::Cyan), Cell::new(notes)]);
-
-    println!("\n🛡️  Cyber-NOte 檔案鑑識與金鑰審計詳情 [{}]", filename);
-    println!("{}", table);
-}
-
-// 🛡️ 雲端檔案清單與金鑰審計鑑識合併處理 (a -l / a -k)
-fn handle_list_and_ledger_command(verbose: bool) {
-    let gist_id = GameConfig::get_gist_id().unwrap_or_default();
-    if !gist_id.is_empty() && gist_id != "未配置" {
-        let clean_id = GameConfig::extract_clean_id(&gist_id);
-        println!("🌐 倉庫網址 : https://gist.github.com/{}", clean_id);
-    }
-    println!("📡 [雲端檢索] 正在連線 GitHub Gist 比對遠端 Hash 與清單，請稍候...");
-
-    let note_dir = GameConfig::get_note_dir();
-    let mut ledger = a::ledger::load_ledger();
-    let mut unified_cfg = GameConfig::read_unified_config();
-
-    // 取得 GitHub Token
     let token = match get_github_token(verbose) {
         Ok(t) => t,
         Err(e) => {
-            println!("❌ 錯誤：無法取得 GitHub Token: {}", e);
-            a::ledger::print_ledger_table();
+            println!("❌ 無法取得 GitHub Token: {}", e);
+            println!("💡 請先執行 'a --init' 配置並封裝 GPG 憑證。");
             return;
         }
     };
 
-    // 檢查遠端 Gist 的 Commit Hash 是否有變動，若有變動自動對齊本地審計簿
-    let mut sync_ledger = false;
-    if let Ok(remote_commit) = a::gist::get_gist_commit_hash(&token, verbose) {
-        let cached_commit = unified_cfg.cached_commit_hash.clone().unwrap_or_default();
-        if remote_commit != cached_commit {
-            if verbose {
-                println!("📡 [Commit Hash 偵測] 發現遠端 Gist Commit Hash 變動 (本地: {}, 遠端: {})，自動觸發同步...", cached_commit, remote_commit);
-            }
-            sync_ledger = true;
-            unified_cfg.cached_commit_hash = Some(remote_commit);
-            let _ = GameConfig::write_unified_config(&unified_cfg);
-        }
-    }
+    let note_dir = GameConfig::get_note_dir();
+    let old_gist_id = GameConfig::get_gist_url().ok().and_then(|url| {
+        url.split('/').last().map(|s| s.to_string())
+    }).unwrap_or_default();
 
-    // 獲取遠端 Gist 檔案詳情（含大小）
-    let mut remote_files_map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    let remote_details_res = a::gist::list_gist_files_with_details(&token, verbose);
-    let is_online = remote_details_res.is_ok();
+    println!("📂 正在掃描本地加密倉庫目錄: {:?}", note_dir);
+    let mut files_to_migrate = std::collections::HashMap::new();
 
-    if let Ok(details) = remote_details_res {
-        for d in details {
-            remote_files_map.insert(d.filename, d.size);
-        }
-    }
-
-    // 若線上連線成功，則以遠端最新列表覆蓋本地快取，並清理本地已自遠端刪除的孤立記錄
-    if is_online {
-        // 1. 同步覆蓋清理本地審計簿：若檔案在遠端已被刪除，且本地磁碟亦不存在，則自本地審計簿徹底剔除
-        let initial_records_count = ledger.records.len();
-        ledger.records.retain(|r| {
-            remote_files_map.contains_key(&r.file_name) || note_dir.join(&r.file_name).exists()
-        });
-        if ledger.records.len() != initial_records_count {
-            let _ = a::ledger::save_ledger(&ledger);
-        }
-
-        // 2. 若 Commit Hash 變動或尚未登記過新檔案，則同步新檔案元數據至審計簿
-        if sync_ledger {
-            if verbose {
-                println!("📡 [雲端與金鑰鑑識 Sync] 正在同步遠端新檔案至本地審計簿...");
-            }
-            if let Ok(remote_commit) = a::gist::get_gist_commit_hash(&token, false) {
-                unified_cfg.cached_commit_hash = Some(remote_commit);
-                let _ = GameConfig::write_unified_config(&unified_cfg);
-            }
-
-            for (filename, &remote_size) in &remote_files_map {
-                let is_gpg = filename.ends_with(".gpg");
-                let local_path = note_dir.join(filename);
-                
-                let existing_record = ledger.records.iter().find(|r| &r.file_name == filename);
-                let has_valid_key = if let Some(rec) = existing_record {
-                    if is_gpg {
-                        !rec.key_id.is_empty() && rec.key_id != "-" && !rec.key_id.contains("未知")
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                };
-
-                if has_valid_key {
-                    continue;
-                }
-
-                let mut key_id = String::new();
-                let mut cipher_mode = "GPG_ENCRYPTED".to_string();
-
-                if !is_gpg {
-                    key_id = "-".to_string();
-                    cipher_mode = "PLAINTEXT".to_string();
-                } else {
-                    if local_path.exists() {
-                        let extracted = a::ledger::extract_key_id_from_gpg_file(&local_path);
-                        if !extracted.contains("對稱") && !extracted.contains("封包") && !extracted.is_empty() {
-                            key_id = extracted;
-                        }
-                    } else {
-                        if let Ok(content) = a::gist::fetch_from_gist(filename, &token, false) {
-                            let temp_path = note_dir.join(format!(".temp_inspect_{}", filename));
-                            if fs::write(&temp_path, content.as_bytes()).is_ok() {
-                                let extracted = a::ledger::extract_key_id_from_gpg_file(&temp_path);
-                                if !extracted.contains("對稱") && !extracted.contains("封包") && !extracted.is_empty() {
-                                    key_id = extracted;
-                                }
-                                let _ = fs::remove_file(&temp_path);
-                            }
-                        }
-                    }
-                }
-
-                let size = if local_path.exists() {
-                    fs::metadata(&local_path).map(|m| m.len() as usize).unwrap_or(remote_size as usize)
-                } else {
-                    remote_size as usize
-                };
-
-                let _ = a::ledger::record_ledger_entry(
-                    filename,
-                    &local_path.to_string_lossy(),
-                    &key_id,
-                    &cipher_mode,
-                    0,
-                    1,
-                    &vec![0u8; size],
-                    "Synced via Gist alignment",
-                );
-            }
-            ledger = a::ledger::load_ledger();
-        }
-    }
-
-    // 收集本地目錄檔案
-    let mut local_files: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(&note_dir) {
         for entry in entries.flatten() {
-            if let Some(name) = entry.path().file_name().and_then(|n| n.to_str()) {
-                if !name.starts_with('.') && !local_files.iter().any(|f| f == name) {
-                    local_files.push(name.to_string());
+            let path = entry.path();
+            if path.is_file() {
+                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                // 排除本地設定與敏感憑證檔，只遷移加密筆記與文檔
+                if fname != "gist_id" && fname != "key_id" && fname != "token.gpg" && fname != "dir" {
+                    if let Ok(content) = fs::read_to_string(&path) {
+                        files_to_migrate.insert(fname.to_string(), content);
+                        println!(
+                            "  📦 已裝箱待遷移檔案: {} ({:.2} KB)",
+                            fname,
+                            path.metadata().map(|m| m.len()).unwrap_or(0) as f64 / 1024.0
+                        );
+                    }
                 }
             }
         }
     }
 
-    let mut local_only_files: Vec<String> = Vec::new();
+    if files_to_migrate.is_empty() {
+        println!("ℹ️  本地倉庫暫無額外文檔，將初始化乾淨保險庫基準檔。");
+    }
 
-    let cloud_file_names: Vec<String> = if is_online {
-        // 🌟 線上模式：遠端清單 100% 以 GitHub Gist 實際取得的檔案為準，絕不盲目攙入歷史殘留檔案！
-        let mut remote_keys: Vec<String> = remote_files_map.keys().cloned().collect();
-        remote_keys.sort();
-
-        // 覆蓋更新本地持久化快取
-        unified_cfg.cached_remote_files = Some(remote_keys.clone());
-        let _ = GameConfig::write_unified_config(&unified_cfg);
-        remote_keys
-    } else {
-        // 離線/斷網模式：自本地持久化快取優雅載入
-        println!("⚠️ [離線檢索] 無法連線遠端 GitHub Gist，正在載入本地持久化快取清單...");
-        let mut cached_list = if let Some(ref cached) = unified_cfg.cached_remote_files {
-            cached.clone()
-        } else {
-            ledger.records.iter().map(|r| r.file_name.clone()).collect()
-        };
-        cached_list.sort();
-        cached_list.dedup();
-        cached_list
-    };
-
-    for lfile in local_files {
-        let in_cloud = cloud_file_names.contains(&lfile);
-        if !in_cloud {
-            if !local_only_files.contains(&lfile) {
-                local_only_files.push(lfile);
+    println!("\n🚀 正在向 GitHub 發起乾淨新倉庫建立請求 (歷史版本計數將徹底歸零)...");
+    let desc = format!("Cyber-NOte Vault [Clean Slate - Purged History @ {}]", Local::now().format("%Y-%m-%d %H:%M:%S"));
+    match create_clean_slate_gist(&files_to_migrate, &desc, &token, false, verbose) {
+        Ok(new_gist_id) => {
+            println!("✅ 全新 Gist 倉庫創建成功！");
+            println!("  🆕 新倉庫 ID : {}", new_gist_id);
+            if !old_gist_id.is_empty() {
+                println!("  🏛️  舊倉庫 ID : {}", old_gist_id);
             }
+
+            // 更新本地 gist_id
+            let gist_file = note_dir.join("gist_id");
+            let _ = fs::write(&gist_file, &new_gist_id);
+            let app_gist = GameConfig::get_app_config_dir().join("gist_id");
+            let _ = fs::write(&app_gist, &new_gist_id);
+            println!("  🎯 本地同步管道已自動重新錨定至新倉庫！");
+
+            if delete_old && !old_gist_id.is_empty() && old_gist_id != new_gist_id {
+                println!("🗑️  正在銷毀帶有舊修改歷史記錄的舊倉庫: {}...", old_gist_id);
+                match delete_gist(&old_gist_id, &token, verbose) {
+                    Ok(_) => println!("  💥 舊倉庫已在 GitHub 上徹底銷毀，歷史編輯紀錄完全抹除！"),
+                    Err(e) => println!("  ⚠️  舊倉庫刪除失敗 (請確認 Token 具備 gist 刪除權限): {}", e),
+                }
+            } else if !old_gist_id.is_empty() {
+                println!("💡 提示：若需在 GitHub 上徹底刪除舊倉庫，可加上 --delete-old 參數。");
+            }
+
+            println!("\n✨ 遷移完成！歷史修訂痕跡已完全抹除切斷。");
+        }
+        Err(e) => {
+            println!("❌ 創建新倉庫失敗: {}", e);
         }
     }
-    local_only_files.sort();
-
-    let mut table = Table::new();
-    table.load_preset(NOTHING);
-
-    let mut counter = 1;
-
-    for filename in &cloud_file_names {
-        table.add_row(vec![
-            Cell::new(format!("[{:02}]", counter)).fg(Color::Cyan),
-            Cell::new(filename).fg(Color::Green),
-        ]);
-        counter += 1;
-    }
-
-    for filename in &local_only_files {
-        table.add_row(vec![
-            Cell::new(format!("[{:02}]", counter)).fg(Color::Cyan),
-            Cell::new(filename).fg(Color::Yellow),
-        ]);
-        counter += 1;
-    }
-
-    println!("{}", table);
-    println!("💡 想查看檔案詳細資訊，請使用參數: a --show <文件名>");
 }
 
 // 🛡️ 遠端檔案在位套殼加密控制邏輯 (Remote In-Place Encapsulate & Clean Original)
-#[allow(dead_code)]
 fn handle_remote_encrypt_command(args: &[String], verbose: bool) {
     let delete_original = !args.iter().any(|a| a == "--keep-raw" || a == "--keep-original");
     let mut filename_opt: Option<&str> = None;
@@ -814,7 +419,9 @@ fn handle_remote_encrypt_command(args: &[String], verbose: bool) {
         }
     };
 
-    println!("\n🛡️  Cyber-NOte 遠端檔案在位套殼加密 (In-Place Encapsulate)");
+    println!("\n╔══════════════════════════════════════════════════════════════╗");
+    println!("║       🛡️  Cyber-NOte 遠端檔案在位套殼加密 (In-Place Encapsulate)║");
+    println!("╚══════════════════════════════════════════════════════════════╝");
     println!("目標遠端檔案: {}", target_file);
     if delete_original {
         println!("策略：原明文檔案將在遠端徹底刪除銷毀，僅留存加密密文殼！");
@@ -892,9 +499,9 @@ fn handle_remote_encrypt_command(args: &[String], verbose: bool) {
     ) {
         Ok(_) => {
             println!("\n✨ 遠端套殼加密完成！");
-            paint_line(&format!("  🔒 遠端已發佈密文殼: {}", new_encrypted_name), TerminalColor::Normal);
+            paint_line(&format!("  🔒 遠端已發佈密文殼: {}", new_encrypted_name), TerminalColor::Green);
             if delete_original {
-                paint_line(&format!("  🗑️  遠端原明文檔案已徹底刪除: {}", target_file), TerminalColor::Gray);
+                paint_line(&format!("  🗑️  遠端原明文檔案已徹底刪除: {}", target_file), TerminalColor::Cyan);
             }
             println!("  🛡️  加密層級: 第 {} 層 | 金鑰/模式: {}", layer, cipher_mode);
             println!("  📂 本地安全副本已存入: {:?}", local_output_path);
@@ -905,9 +512,19 @@ fn handle_remote_encrypt_command(args: &[String], verbose: bool) {
     }
 }
 
+// 偵測是否具備圖形桌面環境 (避免 NixOS headless systemd 服務觸發 xdg-open)
+fn has_gui_session() -> bool {
+    let has_display = env::var("DISPLAY").map(|v| !v.trim().is_empty()).unwrap_or(false);
+    let has_wayland = env::var("WAYLAND_DISPLAY").map(|v| !v.trim().is_empty()).unwrap_or(false);
+    has_display || has_wayland
+}
+
 // 🌐 網頁端管理引擎控制邏輯 (Cyber-NOte Web Engine - Rust 原生零依賴獨立伺服器)
-fn handle_web_command(port_opt: Option<&str>) {
-    let port_str = port_opt.unwrap_or("3000");
+fn handle_web_command(sub_action: Option<&str>, port_opt: Option<&str>, no_open: bool) {
+    let env_port = env::var("PORT").ok();
+    let port_str = port_opt
+        .or(env_port.as_deref())
+        .unwrap_or("3000");
     let port: u16 = port_str.parse().unwrap_or(3000);
     let config_dir = GameConfig::get_app_config_dir();
     if !config_dir.exists() {
@@ -916,40 +533,103 @@ fn handle_web_command(port_opt: Option<&str>) {
     let pid_file = config_dir.join("web.pid");
     let state_file = config_dir.join("web.state");
 
-    let is_already_running = std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok();
-    if is_already_running {
-        let _ = fs::write(&state_file, "active");
-        println!("\n🟢 Cyber-NOte Web 管理引擎已在埠號 {} 前台運行中！", port);
-        println!("🌐 存取位址: http://localhost:{}", port);
-        println!("📄 統一設定: ~/.local/share/cyber-note/config.json");
-        let _ = std::process::Command::new("xdg-open")
-            .arg(format!("http://localhost:{}", port))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        return;
+    match sub_action {
+        Some("stop") => {
+            let _ = fs::write(&state_file, "standby");
+            let mut stopped = false;
+            if pid_file.exists() {
+                if let Ok(pid_str) = fs::read_to_string(&pid_file) {
+                    let pid = pid_str.trim();
+                    if !pid.is_empty() {
+                        println!("🛑 正在停止 Web 網頁端管理引擎 (PID: {})...", pid);
+                        let _ = std::process::Command::new("kill").arg(pid).status();
+                        stopped = true;
+                    }
+                }
+                let _ = fs::remove_file(&pid_file);
+            }
+            if stopped {
+                println!("✨ Web 網頁端管理引擎已進入待機 (STANDBY)。");
+            } else {
+                println!("ℹ️  Web 網頁端管理引擎已切換為待機模式 (STANDBY)。");
+            }
+            println!("💡 Rust 原生核心持續維持後台安全審計與命令處理。可隨時執行 'a --web' 啟動。");
+        }
+        Some("status") => {
+            let is_active = std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok();
+
+            println!("┌────────────────────────────────────────────────────────────┐");
+            println!("│ 🌐 Cyber-NOte Web 網頁端管理引擎 · 狀態監控                │");
+            println!("├────────────────────────────────────────────────────────────┤");
+            println!(
+                "│ 引擎狀態 : {:<47} │",
+                if is_active {
+                    "🟢 運行中 (ACTIVE)"
+                } else {
+                    "⚪ 待機中 (STANDBY - 預設關閉)"
+                }
+            );
+            println!("│ 服務埠號 : {:<47} │", port);
+            println!("│ 存取位址 : {:<47} │", format!("http://localhost:{}", port));
+            println!(
+                "│ 統一設定 : {:<47} │",
+                GameConfig::get_unified_config_path()
+                    .to_str()
+                    .unwrap_or("~/.local/share/cyber-note/config.json")
+            );
+            println!(
+                "│ 架構核心 : {:<47} │",
+                "Rust 原生獨立 Web 引擎 (免安裝外掛/套件)"
+            );
+            println!("└────────────────────────────────────────────────────────────┘");
+            if !is_active {
+                println!("👉 若要啟動網頁端管理介面，請執行: a --web");
+            } else {
+                println!("👉 若要關閉網頁端管理介面，請執行: a --web stop");
+            }
+        }
+        _ => {
+            let is_already_running = std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok();
+            if is_already_running {
+                let _ = fs::write(&state_file, "active");
+                println!("\n🟢 Cyber-NOte Web 管理引擎已在埠號 {} 正常運行中！", port);
+                println!("🌐 存取位址: http://localhost:{}", port);
+                println!("📄 統一設定: {:?}", GameConfig::get_unified_config_path());
+                if !no_open && has_gui_session() {
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(format!("http://localhost:{}", port))
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+                return;
+            }
+
+            println!("\n╔══════════════════════════════════════════════════════════════╗");
+            println!("║          🛡️  Cyber-NOte 系統 · Web 網頁端管理引擎            ║");
+            println!("╚══════════════════════════════════════════════════════════════╝");
+            println!("🚀 Web 網頁端管理後台已喚醒！");
+            println!("🌐 存取位址: http://localhost:{}", port);
+            println!("📊 架構核心: Rust 原生獨立 Web 引擎 (免安裝外掛/套件，純原生極致運行)");
+            println!("📄 統一設定: {:?}", GameConfig::get_unified_config_path());
+            println!("💡 提示: 執行 'a --web stop' 可將網頁端切換回待機狀態，按 Ctrl+C 可停止服務。\n");
+
+            start_rust_native_web_server(port, &pid_file, &state_file, no_open);
+        }
     }
-
-    println!("\n🛡️  Cyber-NOte 系統 · Web 視覺化伺服器 (Port: {})", port);
-    println!("🚀 Web 伺服器正在前台監聽運行中...");
-    println!("🌐 存取位址: http://localhost:{}", port);
-    println!("📊 架構核心: Rust 原生獨立 Web 引擎 (免安裝外掛/套件，純原生極致運行)");
-    println!("📄 統一設定: ~/.local/share/cyber-note/config.json");
-    println!("🛑 提示: 伺服器在前台持續監聽，按下 [ Ctrl + C ] 即可隨時停止 Web 伺服器。\n");
-
-    start_rust_native_web_server(port, &pid_file, &state_file);
 }
 
 // ⚡ 啟動 Rust 原生獨立 Web 伺服器 (Zero-Dependency)
-fn start_rust_native_web_server(port: u16, pid_file: &Path, state_file: &Path) {
+fn start_rust_native_web_server(port: u16, pid_file: &Path, state_file: &Path, no_open: bool) {
     let pid = std::process::id();
     let _ = fs::write(pid_file, pid.to_string());
     let _ = fs::write(state_file, "active");
 
-    let listener = match TcpListener::bind(format!("0.0.0.0:{}", port)) {
+    let bind_host = env::var("CYBER_NOTE_BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let listener = match TcpListener::bind(format!("{}:{}", bind_host, port)) {
         Ok(l) => l,
         Err(e) => {
-            println!("❌ 伺服器綁定埠號 0.0.0.0:{} 失敗: {}", port, e);
+            println!("❌ 伺服器綁定埠號 {}:{} 失敗: {}", bind_host, port, e);
             let _ = fs::remove_file(pid_file);
             return;
         }
@@ -957,13 +637,15 @@ fn start_rust_native_web_server(port: u16, pid_file: &Path, state_file: &Path) {
 
     println!("✨ Rust 原生 Web 伺服器已成功就緒 (PID: {})！", pid);
     println!("🌐 本地網頁管理端: http://localhost:{}", port);
-    println!("⚡ 隨時監控並同步統一設定: ~/.local/share/cyber-note/config.json\n");
+    println!("⚡ 隨時監控並同步統一設定: {:?}\n", GameConfig::get_unified_config_path());
 
-    let _ = std::process::Command::new("xdg-open")
-        .arg(format!("http://localhost:{}", port))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    if !no_open && has_gui_session() {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(format!("http://localhost:{}", port))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 
     for stream in listener.incoming() {
         match stream {
@@ -1029,7 +711,7 @@ fn handle_http_connection(mut stream: TcpStream) {
     }
 
     if path == "/api/rust/status" {
-        let _cfg = GameConfig::read_unified_config();
+        let cfg = GameConfig::read_unified_config();
         let note_dir = GameConfig::get_note_dir();
         let config_dir = GameConfig::get_app_config_dir();
         let key_id = GameConfig::get_gpg_user_id().unwrap_or_else(|_| "未配置".to_string());
@@ -1355,7 +1037,11 @@ fn get_embedded_dashboard_html() -> &'static str {
         <div class="space-y-2.5 font-mono text-xs">
           <div class="bg-black/50 p-2.5 rounded border border-gray-800">
             <span class="text-emerald-400">a -w</span>
-            <div class="text-gray-400 text-[11px] mt-0.5 font-sans">啟動 Web 伺服器 (Ctrl+C 停止)</div>
+            <div class="text-gray-400 text-[11px] mt-0.5 font-sans">喚醒 Rust 原生 Web 伺服器</div>
+          </div>
+          <div class="bg-black/50 p-2.5 rounded border border-gray-800">
+            <span class="text-emerald-400">a -w stop</span>
+            <div class="text-gray-400 text-[11px] mt-0.5 font-sans">關閉 Web 伺服器並切換待機</div>
           </div>
           <div class="bg-black/50 p-2.5 rounded border border-gray-800">
             <span class="text-emerald-400">a -d --all</span>
@@ -1463,211 +1149,13 @@ fn get_embedded_dashboard_html() -> &'static str {
 }
 
 
-// 🛡️ 檔案加密（支援多參數批量與 --all）
-fn handle_encrypt_command(args: &[String], verbose: bool) {
-    let is_pass_cmd = args.len() > 1 && (args[1] == "-p" || args[1] == "-ep" || args[1] == "-pe");
-    let is_all = args.iter().any(|a| a == "-b" || a == "-a");
-    let mut file_paths = Vec::new();
+// 🛡️ 新增功能：a -p 檔案加密（支援普通文本、.gpg 巢狀多層加密、無金鑰密碼防窮舉加固與直接上傳）
+fn handle_protect_command(args: &[String], verbose: bool) {
+    let mut file_path_opt: Option<&str> = None;
     let mut pass_opt: Option<String> = None;
-    let mut key_id_opt: Option<String> = None;
     let mut iter_opt: Option<u64> = None;
     let mut upload = false;
-    let mut out_path_opt: Option<String> = None;
-
-    if is_pass_cmd {
-        if args.len() < 4 {
-            println!("❌ 錯誤：參數不足。");
-            println!("💡 範例: a -p [密碼] [檔案] (例: a -p MyPass123 1.txt)");
-            return;
-        }
-        pass_opt = Some(args[2].clone());
-        for arg in args.iter().skip(3) {
-            if arg == "-s" || arg == "-u" {
-                upload = true;
-            } else if !arg.starts_with('-') {
-                file_paths.push(arg.clone());
-            }
-        }
-    } else {
-        let mut skip_next = false;
-        for (i, arg) in args.iter().enumerate() {
-            if i == 0 || i == 1 {
-                continue;
-            }
-            if skip_next {
-                skip_next = false;
-                continue;
-            }
-            if arg == "--pass" || arg == "-P" || arg == "--password" || arg == "-p" {
-                if i + 1 < args.len() {
-                    pass_opt = Some(args[i + 1].clone());
-                    skip_next = true;
-                }
-            } else if arg == "--id" || arg == "--key" {
-                if i + 1 < args.len() {
-                    key_id_opt = Some(args[i + 1].clone());
-                    skip_next = true;
-                }
-            } else if arg == "--iter" || arg == "--iterations" {
-                if i + 1 < args.len() {
-                    iter_opt = args[i + 1].parse::<u64>().ok();
-                    skip_next = true;
-                }
-            } else if arg == "--out" || arg == "-o" {
-                if i + 1 < args.len() {
-                    out_path_opt = Some(args[i + 1].clone());
-                    skip_next = true;
-                }
-            } else if arg == "-u" || arg == "--upload" || arg == "-s" || arg == "--sync" {
-                upload = true;
-            } else if arg == "--all" || arg == "-a" {
-                // is_all = true
-            } else if !arg.starts_with('-') {
-                file_paths.push(arg.clone());
-            }
-        }
-    }
-
-    let note_dir = GameConfig::get_note_dir();
-    if is_all {
-        let _ = fs::create_dir_all(&note_dir);
-        if let Ok(entries) = fs::read_dir(&note_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if !name.ends_with(".gpg") && !name.ends_with(".asc") && !name.starts_with('.') {
-                            file_paths.push(path.to_str().unwrap().to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if file_paths.is_empty() {
-        println!("❌ 錯誤：請指定欲加密的檔案路徑或使用 --all。");
-        return;
-    }
-
-    for target_file in file_paths {
-        let target_path = Path::new(&target_file);
-        if !target_path.exists() {
-            println!("❌ 錯誤：指定檔案不存在 -> {}", target_file);
-            continue;
-        }
-
-        let raw_bytes = match fs::read(target_path) {
-            Ok(b) => b,
-            Err(e) => {
-                println!("❌ 錯誤：無法讀取檔案內容 ({}): {}", target_file, e);
-                continue;
-            }
-        };
-
-        let current_layer = calculate_gpg_layer(&target_file);
-        let target_layer = current_layer + 1;
-
-        let default_out = format!("{}.gpg", target_file);
-        let out_file_path_str = out_path_opt.clone().unwrap_or(default_out);
-        let out_path_obj = Path::new(&out_file_path_str);
-        let out_file_name = out_path_obj
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&out_file_path_str);
-
-        let default_key = GameConfig::get_gpg_user_id();
-        let active_key = key_id_opt.clone().or(default_key.ok());
-        let s2k_count = iter_opt.unwrap_or(DEFAULT_S2K_COUNT);
-
-        let (ciphertext, cipher_mode, key_id_used, _iterations_used) = if let Some(ref pass) = pass_opt {
-            match encrypt_symmetric_s2k(&raw_bytes, pass, s2k_count) {
-                Ok(c) => (
-                    c,
-                    "GPG_SYMMETRIC_S2K".to_string(),
-                    format!("SYMMETRIC-S2K ({} 輪)", s2k_count),
-                    s2k_count,
-                ),
-                Err(e) => {
-                    println!("❌ 加密失敗 ({}): {}", target_file, e);
-                    continue;
-                }
-            }
-        } else if let Some(ref gpg_key) = active_key {
-            match encrypt_with_gpg(&raw_bytes, gpg_key) {
-                Ok(c) => (c, "GPG_PUBLIC_KEY".to_string(), gpg_key.clone(), 0),
-                Err(e) => {
-                    println!("❌ 加密失敗 ({}): {}", target_file, e);
-                    continue;
-                }
-            }
-        } else {
-            match GameConfig::get_gpg_user_id() {
-                Ok(k) => match encrypt_with_gpg(&raw_bytes, &k) {
-                    Ok(c) => (c, "GPG_PUBLIC_KEY".to_string(), k, 0),
-                    Err(e) => {
-                        println!("❌ 加密失敗 ({}): {}", target_file, e);
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    println!("❌ 無法取得預設 GPG 金鑰: {}", e);
-                    continue;
-                }
-            }
-        };
-
-        if let Err(e) = fs::write(out_path_obj, ciphertext.as_bytes()) {
-            println!("❌ 寫入加密檔案失敗: {}", e);
-            continue;
-        }
-
-        let sha256 = compute_sha256(ciphertext.as_bytes());
-
-        let key_display = if cipher_mode == "GPG_SYMMETRIC_S2K" {
-            "GPG 對稱加密".to_string()
-        } else {
-            let short_id = if key_id_used.len() >= 8 {
-                &key_id_used[key_id_used.len() - 8..]
-            } else {
-                &key_id_used
-            };
-            format!("GPG 公鑰加密 (Key ID: {})", short_id)
-        };
-        println!("🛡️ 檔案 [{}] 加密成功：", target_file);
-        println!("{}", key_display);
-        println!("密文大小 : {:.2} KB ({} Bytes)", ciphertext.len() as f64 / 1024.0, ciphertext.len());
-        println!("雜湊校驗 : SHA-256: {}", &sha256[..32]);
-
-        let _ = record_ledger_entry(
-            out_file_name,
-            &out_file_path_str,
-            &key_id_used,
-            &cipher_mode,
-            if cipher_mode == "GPG_SYMMETRIC_S2K" { s2k_count } else { 0 },
-            target_layer,
-            ciphertext.as_bytes(),
-            &format!("批量/複合封裝第 {} 層", target_layer),
-        );
-
-        if upload {
-            match get_github_token(verbose) {
-                Ok(token) => {
-                    println!("☁️  正在將加密包裹推送至雲端 Gist【{}】...", out_file_name);
-                    let _ = sync_to_gist(&ciphertext, out_file_name, &token, verbose);
-                }
-                Err(_) => {}
-            }
-        }
-    }
-}
-
-// 🔓 檔案解密還原一層 (支援多參數批量與 --all)
-fn handle_decrypt_command(args: &[String]) {
-    let mut file_paths = Vec::new();
-    let mut pass_opt: Option<String> = None;
-    let mut out_path_opt: Option<String> = None;
-    let is_all = args.iter().any(|a| a == "--all" || a == "-a");
+    let mut out_path_opt: Option<&str> = None;
 
     let mut skip_next = false;
     for (i, arg) in args.iter().enumerate() {
@@ -1683,648 +1171,275 @@ fn handle_decrypt_command(args: &[String]) {
                 pass_opt = Some(args[i + 1].clone());
                 skip_next = true;
             }
-        } else if arg == "--out" || arg == "-o" {
+        } else if arg == "--iter" || arg == "--iterations" {
             if i + 1 < args.len() {
-                out_path_opt = Some(args[i + 1].clone());
+                iter_opt = args[i + 1].parse::<u64>().ok();
                 skip_next = true;
             }
-        } else if arg == "--all" || arg == "-a" {
-            // handled by is_all
-        } else if !arg.starts_with('-') {
-            file_paths.push(arg.clone());
-        }
-    }
-
-    let note_dir = GameConfig::get_note_dir();
-    if is_all {
-        let _ = fs::create_dir_all(&note_dir);
-        if let Ok(entries) = fs::read_dir(&note_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if name.ends_with(".gpg") {
-                            file_paths.push(path.to_str().unwrap().to_string());
-                        }
-                    }
-                }
+        } else if arg == "--out" || arg == "-o" {
+            if i + 1 < args.len() {
+                out_path_opt = Some(&args[i + 1]);
+                skip_next = true;
             }
+        } else if arg == "-u" || arg == "--upload" || arg == "-s" || arg == "--sync" {
+            upload = true;
+        } else if !arg.starts_with('-') && file_path_opt.is_none() {
+            file_path_opt = Some(arg);
         }
     }
 
-    if file_paths.is_empty() {
-        println!("❌ 錯誤：請提供欲解密檔案路徑或使用 --all。範例: a -x 1.gpg 2.gpg 或 a -x --all");
-        return;
-    }
-
-    for target_file in file_paths {
-        let target_path = Path::new(&target_file);
-        if !target_path.exists() {
-            println!("❌ 錯誤：指定檔案不存在 -> {}", target_file);
-            continue;
-        }
-
-        let encrypted_content = match fs::read_to_string(target_path) {
-            Ok(s) => s,
-            Err(e) => {
-                println!("❌ 讀取密文檔案失敗 ({}): {}", target_file, e);
-                continue;
-            }
-        };
-
-        println!("🔓 正在解密還原【{}】...", target_file);
-        let decrypted_bytes = match decrypt_bytes_with_gpg(&encrypted_content, pass_opt.as_deref()) {
-            Ok(b) => b,
-            Err(e) => {
-                println!("❌ 解密失敗 ({}): {}", target_file, e);
-                println!("💡 若為對稱密碼加密檔案，請加上 --pass <密碼> 參數。");
-                continue;
-            }
-        };
-
-        let default_out = if target_file.ends_with(".gpg") {
-            target_file.strip_suffix(".gpg").unwrap().to_string()
-        } else {
-            format!("{}.decrypted", target_file)
-        };
-
-        let out_path = out_path_opt.clone().unwrap_or(default_out);
-        if let Err(e) = fs::write(&out_path, &decrypted_bytes) {
-            println!("❌ 寫入解密檔案失敗 ({}): {}", out_path, e);
-            continue;
-        }
-
-        println!(
-            "✨ 解密成功！已還原至: {} (大小: {:.2} KB)",
-            out_path,
-            decrypted_bytes.len() as f64 / 1024.0
-        );
-    }
-}
-
-// 📂 遞迴掃描本地檔案（排除系統隱藏檔及配置檔）
-fn collect_files_recursive(dir: &Path, base: &Path, files: &mut Vec<(PathBuf, String)>) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Ok(rel) = path.strip_prefix(base) {
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if !filename.starts_with('.') && filename != "config.dae" && filename != "gist_id" && filename != "key_id" {
-                        files.push((path, rel_str));
-                    }
-                }
-            } else if path.is_dir() {
-                let dirname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !dirname.starts_with('.') && dirname != "node_modules" && dirname != "target" && dirname != ".git" {
-                    collect_files_recursive(&path, base, files);
-                }
-            }
-        }
-    }
-}
-
-// 📂 遞迴清理空目錄
-fn remove_empty_dirs_recursive(dir: &Path) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                remove_empty_dirs_recursive(&path);
-                let _ = fs::remove_dir(&path);
-            }
-        }
-    }
-}
-
-// ☁️ 雲端同步與對齊 (a -s / a --sync / a -s --all / a -bs / a -sb / a -su / a -us)
-fn handle_sync_command(args: &[String], verbose: bool) {
-    let timer = Instant::now();
-    let is_raw = args.iter().any(|arg| {
-        arg == "--raw"
-            || arg == "-u"
-            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('u'))
-    });
-    let is_all = args.iter().skip(1).any(|arg| {
-        arg == "--all"
-            || arg == "-a"
-            || arg == "-b"
-            || arg == "-bs"
-            || arg == "-sb"
-            || arg == "all"
-            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('b'))
-    });
-
-    let token = match get_github_token(verbose) {
-        Ok(t) => t,
-        Err(e) => {
-            println!("❌ 錯誤：{}", e);
+    let target_file = match file_path_opt {
+        Some(f) => f,
+        None => {
+            println!("❌ 錯誤：請指定欲加密的檔案路徑。");
+            println!("   範例 1 (一般檔案):   a -p 1.txt");
+            println!("   範例 2 (巢狀加套一層): a -p 1.gpg");
+            println!("   範例 3 (密碼防窮舉): a -p 1.txt --pass 密碼 --iter 65011712");
+            println!("   範例 4 (無密鑰加密上傳): a -p 1.txt --pass 密碼 -u");
             return;
         }
     };
 
-    let note_dir = GameConfig::get_note_dir();
-    if !note_dir.exists() {
-        println!("❌ 錯誤：本地筆記目錄不存在 -> {:?}", note_dir);
+    let target_path = Path::new(target_file);
+    if !target_path.exists() {
+        println!("❌ 錯誤：指定檔案不存在 -> {}", target_file);
         return;
     }
 
-    if is_all {
-        println!("📡 [雲端同步] 正在遞迴掃描本地檔案目錄 {:?} 進行對齊同步...", note_dir);
-        let mut local_files = Vec::new();
-        collect_files_recursive(&note_dir, &note_dir, &mut local_files);
-
-        if local_files.is_empty() {
-            println!("ℹ️ 本地目錄中沒有找到任何檔案可供同步。");
+    let raw_bytes = match fs::read(target_path) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("❌ 錯誤：無法讀取檔案內容: {}", e);
             return;
         }
+    };
 
-        let remote_files = match list_gist_files(&token, verbose) {
-            Ok(f) => f,
-            Err(e) => {
-                println!("⚠️ 獲取遠端 Gist 清單失敗: {}", e);
-                return;
-            }
-        };
+    // 計算現有層級與目標輸出路徑
+    let current_layer = calculate_gpg_layer(target_file);
+    let target_layer = current_layer + 1;
 
-        let local_set: std::collections::HashSet<String> = local_files.iter().map(|(_, r)| r.clone()).collect();
-        let orphan_remote: Vec<String> = remote_files.into_iter().filter(|rf| !local_set.contains(rf)).collect();
+    let default_out = format!("{}.gpg", target_file);
+    let out_file_path = out_path_opt.unwrap_or(&default_out);
+    let out_path_obj = Path::new(out_file_path);
+    let out_file_name = out_path_obj
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(out_file_path);
 
-        println!("☁️  [雲端同步] 本地發現共 {} 個檔案，開始遞迴推送至遠端 Gist 倉庫...", local_files.len());
-        let mut success_count = 0;
-        for (idx, (path, rel_filename)) in local_files.iter().enumerate() {
-            println!("  [{}/{}] 正在推送: {}...", idx + 1, local_files.len(), rel_filename);
-            let content = match fs::read_to_string(path) {
-                Ok(c) => c,
-                Err(_) => match fs::read(path) {
-                    Ok(bytes) => {
-                        if let Ok(s) = String::from_utf8(bytes.clone()) {
-                            s
-                        } else {
-                            String::from_utf8_lossy(&bytes).to_string()
-                        }
-                    }
-                    Err(e) => {
-                        println!("    ⚠️ 讀取檔案失敗: {}", e);
-                        continue;
-                    }
-                },
-            };
+    let gpg_key_result = GameConfig::get_gpg_user_id();
+    let s2k_count = iter_opt.unwrap_or(DEFAULT_S2K_COUNT);
 
-            match sync_to_gist(&content, rel_filename, &token, verbose) {
-                Ok(_) => {
-                    println!("    ✨ 推送成功: {}", rel_filename);
-                    success_count += 1;
-                }
-                Err(e) => {
-                    println!("    ⚠️ 推送失敗 ({}): {}", rel_filename, e);
-                }
-            }
-        }
-
-        // 以本地目錄為準與遠端對齊：清理遠端孤立檔案
-        let mut deleted_count = 0;
-        if !orphan_remote.is_empty() {
-            println!("🧹 [遠端清理] 發現 {} 個遠端孤立檔案（本地已無此檔案），正在刪除以本地目錄為準對齊...", orphan_remote.len());
-            for orphan in &orphan_remote {
-                println!("  🗑️  正在從遠端 Gist 刪除: {}...", orphan);
-                match delete_gist_file(orphan, &token, verbose) {
-                    Ok(_) => {
-                        println!("    ✨ 已自遠端移除: {}", orphan);
-                        deleted_count += 1;
-                    }
-                    Err(e) => {
-                        println!("    ⚠️ 刪除失敗 ({}): {}", orphan, e);
-                    }
-                }
-            }
-        }
-
+    let (ciphertext, cipher_mode, key_id_used, iterations_used) = if let Some(pass) = pass_opt {
+        // 使用者明確指定對稱密碼防窮舉加固加密
         println!(
-            "☁️  [GitHub] 雲端同步對齊完畢！成功推送 {}/{} 個本地檔案，清理 {}/{} 個遠端孤立檔案。以本地目錄為準完全對齊！全流程耗時: {:?}",
-            success_count,
-            local_files.len(),
-            deleted_count,
-            orphan_remote.len(),
-            timer.elapsed()
+            "🔐 加密體系: GPG 對稱密碼加固 (S2K 模式 3 / {} 輪迭代運算，防窮舉破解)...",
+            s2k_count
         );
-        return;
-    }
-
-    // 單檔案同步
-    let custom_path_opt = args.iter().skip(1).find(|&arg| {
-        !arg.starts_with('-') && arg != "sync" && arg != "list" && arg != "download"
-    });
-
-    let current_year = Local::now().format("%Y").to_string();
-    let default_file_path = note_dir.join(format!("{}.note.gpg", current_year));
-    let default_file_str = default_file_path.to_str().unwrap_or("default.note.gpg");
-
-    let (payload_to_send, remote_filename) = if let Some(custom_path) = custom_path_opt {
-        let path_obj = Path::new(custom_path);
-        if !path_obj.exists() {
-            println!("❌ 錯誤：找不到指定的檔案路徑 -> {}", custom_path);
-            return;
-        }
-
-        println!("📦 [1/4 讀取] 正在讀取本地檔案【{}】...", custom_path);
-        let custom_bytes = match fs::read(custom_path) {
-            Ok(bytes) => {
-                println!(
-                    "  ↳ 檔案讀取完畢，大小: {:.2} KB ({} Bytes)",
-                    bytes.len() as f64 / 1024.0,
-                    bytes.len()
-                );
-                bytes
-            }
+        match encrypt_symmetric_s2k(&raw_bytes, &pass, s2k_count) {
+            Ok(c) => (
+                c,
+                "GPG_SYMMETRIC_S2K".to_string(),
+                format!("SYMMETRIC-S2K ({} 輪)", s2k_count),
+                s2k_count,
+            ),
             Err(e) => {
-                println!("❌ 讀取自訂檔案失敗: {}", e);
+                println!("❌ 加密失敗: {}", e);
                 return;
             }
-        };
-
-        let file_stem = match path_obj.file_name() {
-            Some(name) => name.to_str().unwrap_or("file"),
-            None => "file",
-        };
-
-        if is_raw {
-            match String::from_utf8(custom_bytes) {
-                Ok(valid_text) => {
-                    println!("📄 [2/4 模式] 以明文模式傳輸【{}】...", file_stem);
-                    (valid_text, file_stem.to_string())
-                }
-                Err(_) => {
-                    println!(
-                        "❌ 錯誤：該檔案包含二進位資料，無法以明文模式傳輸。請去除 -u 旗標以加密模式上傳！"
-                    );
-                    return;
-                }
+        }
+    } else if let Ok(gpg_key) = gpg_key_result {
+        // 使用系統已鎖定的 GPG 公鑰
+        println!("🔐 加密體系: 系統鎖定 GPG 公鑰 (Key ID: {})...", gpg_key);
+        match encrypt_with_gpg(&raw_bytes, &gpg_key) {
+            Ok(c) => (c, "GPG_PUBLIC_KEY".to_string(), gpg_key, 0),
+            Err(e) => {
+                println!("❌ 加密失敗: {}", e);
+                return;
             }
-        } else {
-            let gpg_user_id = match GameConfig::get_gpg_user_id() {
-                Ok(id) => id,
-                Err(e) => {
-                    println!("❌ {}", e);
-                    return;
-                }
-            };
-            println!(
-                "🔐 [2/4 加密] 正在調用 GPG 金鑰 [{}] 封裝為 ASCII Armor 密文...",
-                gpg_user_id
-            );
-            let gpg_start = Instant::now();
-            let encrypted = match encrypt_with_gpg(&custom_bytes, &gpg_user_id) {
-                Ok(c) => {
-                    println!(
-                        "  ↳ GPG 封裝完成，耗時: {:?}，密文大小: {:.2} KB",
-                        gpg_start.elapsed(),
-                        c.len() as f64 / 1024.0
-                    );
-                    c
-                }
-                Err(e) => {
-                    println!("⚠️ 加密檔案失敗: {}", e);
-                    return;
-                }
-            };
-            let remote_name = format!("{}.gpg", file_stem);
-
-            let _ = record_ledger_entry(
-                &remote_name,
-                custom_path,
-                &gpg_user_id,
-                "GPG_PUBLIC_KEY",
-                0,
-                calculate_gpg_layer(&remote_name),
-                encrypted.as_bytes(),
-                "外部檔案加密同步",
-            );
-
-            (encrypted, remote_name)
         }
     } else {
-        let note_content = match read_note(default_file_str) {
-            Ok(c) => c,
+        // 無金鑰模式：提示設定對稱加密密碼並加固迭代
+        println!("ℹ️  未配置鎖定 GPG 公鑰，啟用無金鑰高強度對稱加密模式。");
+        print!("🔑 請設定防窮舉加密密碼 (預設 S2K 65,011,712 輪加固): ");
+        io::stdout().flush().unwrap();
+        let mut pass_input = String::new();
+        io::stdin().read_line(&mut pass_input).unwrap();
+        let pass = pass_input.trim().to_string();
+        if pass.is_empty() {
+            println!("❌ 錯誤：密碼不得為空。操作終止。");
+            return;
+        }
+        match encrypt_symmetric_s2k(&raw_bytes, &pass, s2k_count) {
+            Ok(c) => (
+                c,
+                "GPG_SYMMETRIC_S2K".to_string(),
+                format!("SYMMETRIC-S2K ({} 輪)", s2k_count),
+                s2k_count,
+            ),
             Err(e) => {
-                println!("❌ 讀取本地機密文檔失敗: {}", e);
+                println!("❌ 加密失敗: {}", e);
                 return;
             }
-        };
-        (note_content, format!("{}.note.gpg", current_year))
+        }
     };
 
-    println!(
-        "🚀 [3/4 傳輸] 正在將【{}】推送至雲端 Gist 倉庫...",
-        remote_filename
+    // 寫入加密密文落盤
+    if let Err(e) = fs::write(out_path_obj, ciphertext.as_bytes()) {
+        println!("❌ 寫入加密檔案失敗: {}", e);
+        return;
+    }
+
+    // 留黨存檔：寫入金鑰歸檔簿 (Key Ledger)
+    let notes = if target_layer > 1 {
+        format!("第 {} 層巢狀多重加密封裝", target_layer)
+    } else {
+        "單層獨立檔案加密封裝".to_string()
+    };
+
+    let _ = record_ledger_entry(
+        out_file_name,
+        out_file_path,
+        &key_id_used,
+        &cipher_mode,
+        iterations_used,
+        target_layer,
+        ciphertext.as_bytes(),
+        &notes,
     );
-    match sync_to_gist(&payload_to_send, &remote_filename, &token, verbose) {
-        Ok(_) => println!("☁️  [GitHub] 同步完成！全流程耗時: {:?}", timer.elapsed()),
-        Err(e) => println!("⚠️  [GitHub] 傳輸失敗: {}", e),
+
+    let sha256 = compute_sha256(ciphertext.as_bytes());
+
+    println!("┌────────────────────────────────────────────────────────────────────────────┐");
+    println!("│ 🛡️  Cyber-NOte 檔案加密封裝報告                                             │");
+    println!("├────────────────────────────────────────────────────────────────────────────┤");
+    println!("│ 來源檔案 : {:<64} │", target_file);
+    println!("│ 輸出檔案 : {:<64} │", out_file_path);
+    println!(
+        "│ 封裝層級 : {:<64} │",
+        format!("第 {} 層 (巢狀封裝)", target_layer)
+    );
+    println!(
+        "│ 加密體系 : {:<64} │",
+        if cipher_mode == "GPG_SYMMETRIC_S2K" {
+            "GPG 對稱加密 (AES-256 + SHA-512)"
+        } else {
+            "GPG 鎖定公鑰加密 (已隔離 SSH)"
+        }
+    );
+    println!(
+        "│ 防窮舉值 : {:<64} │",
+        if iterations_used > 0 {
+            format!("S2K 模式 3 ({} 輪迭代運算)", iterations_used)
+        } else {
+            "GPG 非對稱公鑰體系 (無字典窮舉風險)".to_string()
+        }
+    );
+    println!(
+        "│ 密文大小 : {:<64} │",
+        format!(
+            "{:.2} KB ({} Bytes)",
+            ciphertext.len() as f64 / 1024.0,
+            ciphertext.len()
+        )
+    );
+    println!("│ 雜湊校驗 : {:<64} │", format!("SHA-256: {}", &sha256[..32]));
+    println!("│ 金鑰審計 : {:<64} │", "已鎖定存檔至金鑰歸檔簿 (Key Ledger)");
+    println!("└────────────────────────────────────────────────────────────────────────────┘");
+
+    // 若指定 -u / --upload，同步上傳至 Gist 雲端
+    if upload {
+        match get_github_token(verbose) {
+            Ok(token) => {
+                println!("☁️  [雲端同步] 正在將加密檔案【{}】上傳至 Gist...", out_file_name);
+                match sync_to_gist(&ciphertext, out_file_name, &token, verbose) {
+                    Ok(_) => println!("✅ 雲端上傳成功！已作為加密包裹持久化存檔。"),
+                    Err(e) => println!("⚠️  雲端上傳失敗: {}", e),
+                }
+            }
+            Err(e) => println!("❌ 雲端憑證讀取失敗，略過上傳: {}", e),
+        }
     }
 }
 
-// ☁️ 雲端下載與自動解密對齊 (a -d / a --download / a -d --all / a -bd / a -db)
-fn handle_download_command(args: &[String], verbose: bool) {
-    let timer = Instant::now();
-    let should_decrypt = args.iter().any(|arg| {
-        arg == "-x"
-            || arg == "--decrypt"
-            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('x'))
-    });
-    let is_all = args.iter().skip(1).any(|arg| {
-        arg == "--all"
-            || arg == "-a"
-            || arg == "-b"
-            || arg == "-bd"
-            || arg == "-db"
-            || arg == "all"
-            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('b'))
-    });
+// 🔓 檔案解密還原一層 (支援巢狀剝離一層)
+fn handle_decrypt_command(args: &[String]) {
+    let mut file_path_opt: Option<&str> = None;
+    let mut pass_opt: Option<&str> = None;
+    let mut out_path_opt: Option<&str> = None;
 
-    let mut out_path_opt: Option<String> = None;
     let mut skip_next = false;
     for (i, arg) in args.iter().enumerate() {
-        if i < 2 {
+        if i == 0 || i == 1 {
             continue;
         }
         if skip_next {
             skip_next = false;
             continue;
         }
-        if arg == "-o" || arg == "--out" || arg == "--output" {
+        if arg == "--pass" || arg == "-P" || arg == "--password" {
             if i + 1 < args.len() {
-                out_path_opt = Some(args[i + 1].clone());
+                pass_opt = Some(&args[i + 1]);
                 skip_next = true;
             }
+        } else if arg == "--out" || arg == "-o" {
+            if i + 1 < args.len() {
+                out_path_opt = Some(&args[i + 1]);
+                skip_next = true;
+            }
+        } else if !arg.starts_with('-') && file_path_opt.is_none() {
+            file_path_opt = Some(arg);
         }
     }
 
-    let token = match get_github_token(verbose) {
-        Ok(t) => t,
-        Err(e) => {
-            println!("❌ 錯誤：{}", e);
+    let target_file = match file_path_opt {
+        Some(f) => f,
+        None => {
+            println!("❌ 錯誤：請提供欲解密檔案路徑。範例: a -x 1.gpg.gpg 或 a -x 1.txt.gpg");
             return;
         }
     };
 
-    let note_dir = GameConfig::get_note_dir();
-    let target_dir: PathBuf = if let Some(ref out_dir_str) = out_path_opt {
-        PathBuf::from(out_dir_str)
-    } else {
-        note_dir.clone()
-    };
-    let _ = fs::create_dir_all(&target_dir);
-
-    if is_all {
-        println!("📡 [雲端檢索] 正在掃描 GitHub Gist 倉庫檔案清單以進行批量對齊下載...");
-        let remote_files = match list_gist_files(&token, verbose) {
-            Ok(f) => f,
-            Err(e) => {
-                println!("⚠️ 獲取清單失敗: {}", e);
-                return;
-            }
-        };
-
-        if remote_files.is_empty() {
-            println!("ℹ️ 雲端 Gist 倉庫目前無任何檔案。");
-            return;
-        }
-
-        let mut local_files = Vec::new();
-        collect_files_recursive(&target_dir, &target_dir, &mut local_files);
-
-        let remote_set: std::collections::HashSet<String> = remote_files.iter().cloned().collect();
-
-        println!(
-            "☁️  [雲端同步] 開始下載遠端全量檔案 (共 {} 個) 至 {:?}...",
-            remote_files.len(),
-            target_dir
-        );
-
-        let mut success_count = 0;
-        for (idx, file_name) in remote_files.iter().enumerate() {
-            let local_file_name = if should_decrypt && file_name.ends_with(".gpg") {
-                file_name.strip_suffix(".gpg").unwrap().to_string()
-            } else {
-                file_name.clone()
-            };
-            let target_file_path = target_dir.join(&local_file_name);
-            if let Some(parent) = target_file_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-
-            match fetch_from_gist(file_name, &token, verbose) {
-                Ok(encrypted_content) => {
-                    if should_decrypt {
-                        match decrypt_bytes_with_gpg(&encrypted_content, None) {
-                            Ok(decrypted_bytes) => {
-                                if fs::write(&target_file_path, &decrypted_bytes).is_ok() {
-                                    println!(
-                                        "  [{}/{}] ✨ 已解密還原: {:?} ({:.2} KB)",
-                                        idx + 1,
-                                        remote_files.len(),
-                                        target_file_path,
-                                        decrypted_bytes.len() as f64 / 1024.0
-                                    );
-                                    success_count += 1;
-                                } else {
-                                    println!(
-                                        "  [{}/{}] ⚠️ 寫入磁碟失敗: {:?}",
-                                        idx + 1,
-                                        remote_files.len(),
-                                        target_file_path
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                println!("  [{}/{}] ❌ 解密還原失敗 ({}): {}", idx + 1, remote_files.len(), file_name, e);
-                            }
-                        }
-                    } else {
-                        if fs::write(&target_file_path, encrypted_content.as_bytes()).is_ok() {
-                            println!(
-                                "  [{}/{}] ✨ 已下載入庫: {:?} ({:.2} KB)",
-                                idx + 1,
-                                remote_files.len(),
-                                target_file_path,
-                                encrypted_content.len() as f64 / 1024.0
-                            );
-                            success_count += 1;
-                        } else {
-                            println!(
-                                "  [{}/{}] ⚠️ 寫入磁碟失敗: {:?}",
-                                idx + 1,
-                                remote_files.len(),
-                                target_file_path
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    println!("  [{}/{}] ❌ 下載失敗 ({}): {}", idx + 1, remote_files.len(), file_name, e);
-                }
-            }
-        }
-
-        // 以遠端為準與本地對齊：本地有多餘檔案則清理
-        let mut deleted_count = 0;
-        let mut local_orphans = Vec::new();
-        for (local_path, rel_str) in local_files {
-            let matches_remote = remote_set.contains(&rel_str)
-                || (should_decrypt && remote_set.contains(&format!("{}.gpg", rel_str)));
-            if !matches_remote {
-                local_orphans.push((local_path, rel_str));
-            }
-        }
-
-        if !local_orphans.is_empty() {
-            println!("🧹 [本地清理] 發現 {} 個本地多餘檔案（遠端已無此檔案），正在刪除以遠端為準對齊...", local_orphans.len());
-            for (local_path, rel_str) in local_orphans {
-                println!("  🗑️  正在自本地移除: {}...", rel_str);
-                if fs::remove_file(&local_path).is_ok() {
-                    println!("    ✨ 已自本地清除: {}", rel_str);
-                    deleted_count += 1;
-                } else {
-                    println!("    ⚠️ 移除本地檔案失敗: {:?}", local_path);
-                }
-            }
-            remove_empty_dirs_recursive(&target_dir);
-        }
-
-        println!(
-            "☁️  [GitHub] 本地對齊完畢！成功下載 {}/{} 個遠端檔案，清理 {} 個本地多餘檔案。以遠端倉庫為準完全對齊！全流程耗時: {:?}",
-            success_count,
-            remote_files.len(),
-            deleted_count,
-            timer.elapsed()
-        );
+    let target_path = Path::new(target_file);
+    if !target_path.exists() {
+        println!("❌ 錯誤：指定檔案不存在 -> {}", target_file);
         return;
     }
 
-    // 🌟 單檔案下載（支援 -o 自訂檔名與 ./ 下載至本地工作目錄）
-    let current_year = Local::now().format("%Y").to_string();
-    let mut raw_target_opt: Option<String> = None;
-    let mut i = 2;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "-o" || a == "--out" || a == "--output" {
-            i += 2;
-            continue;
+    let encrypted_content = match fs::read_to_string(target_path) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("❌ 讀取密文檔案失敗: {}", e);
+            return;
         }
-        if a == "-x" || a == "--decrypt" || a == "-v" || a == "-vv" || a == "--verbose" {
-            i += 1;
-            continue;
-        }
-        if !a.starts_with('-') && raw_target_opt.is_none() {
-            raw_target_opt = Some(a.clone());
-        }
-        i += 1;
-    }
-
-    let raw_target = match raw_target_opt {
-        Some(t) => t,
-        None => current_year.clone(),
     };
 
-    let remote_file_name =
-        if raw_target.len() == 4 && raw_target.chars().all(|c| c.is_ascii_digit()) {
-            format!("{}.note.gpg", raw_target)
-        } else {
-            raw_target.clone()
-        };
+    println!("🔓 正在解密還原【{}】...", target_file);
+    let decrypted_bytes = match decrypt_bytes_with_gpg(&encrypted_content, pass_opt) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("❌ 解密失敗: {}", e);
+            println!("💡 若為對稱密碼加密檔案，請加上 --pass <密碼> 參數。");
+            return;
+        }
+    };
 
-    let local_file_name = if should_decrypt && remote_file_name.ends_with(".gpg") {
-        remote_file_name.strip_suffix(".gpg").unwrap().to_string()
+    let default_out = if target_file.ends_with(".gpg") {
+        target_file.strip_suffix(".gpg").unwrap().to_string()
     } else {
-        remote_file_name.clone()
+        format!("{}.decrypted", target_file)
     };
 
-    let target_local_path: PathBuf = if let Some(ref out_path_str) = out_path_opt {
-        let p = Path::new(out_path_str);
-        if out_path_str.ends_with('/') || p.is_dir() {
-            p.join(&local_file_name)
-        } else {
-            PathBuf::from(out_path_str)
-        }
-    } else if raw_target.starts_with("./")
-        || raw_target.starts_with("../")
-        || raw_target.starts_with('/')
-    {
-        PathBuf::from(&raw_target)
-    } else {
-        note_dir.join(&local_file_name)
-    };
-
-    if let Some(parent) = target_local_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
-    }
-    let target_local_str = target_local_path.to_str().unwrap_or(&local_file_name);
-
-    println!("☁️  [雲端同步] 正在從 Gist 請求【{}】...", remote_file_name);
-    match fetch_from_gist(&remote_file_name, &token, verbose) {
-        Ok(encrypted_content) => {
-            if should_decrypt {
-                println!("🔓 正在調用 GPG 進行解密還原...");
-                match decrypt_bytes_with_gpg(&encrypted_content, None) {
-                    Ok(decrypted_bytes) => {
-                        if fs::write(&target_local_path, &decrypted_bytes).is_ok() {
-                            println!(
-                                "✨ 檔案已成功解密還原至: {} (大小: {:.2} KB)",
-                                target_local_str,
-                                decrypted_bytes.len() as f64 / 1024.0
-                            );
-                        } else {
-                            println!("⚠️ 寫入本地磁碟失敗: {}", target_local_str);
-                        }
-                    }
-                    Err(e) => println!("⚠️ 解密失敗: {}", e),
-                }
-            } else {
-                if fs::write(&target_local_path, encrypted_content.as_bytes()).is_ok() {
-                    println!(
-                        "✨ 密文包裹已成功下載至: {} (大小: {:.2} KB)",
-                        target_local_str,
-                        encrypted_content.len() as f64 / 1024.0
-                    );
-                } else {
-                    println!("⚠️ 寫入本地磁碟失敗: {}", target_local_str);
-                }
-            }
-        }
-        Err(e) => println!("⚠️ 下載失敗: {}", e),
-    }
-}
-
-// 💡 幫助說明與用法規範表（基於 comfy-table 精確對齊）
-fn print_usage_table() {
-    let raw_info = include_str!("../a.info");
-    let mut table = Table::new();
-    table.load_preset(NOTHING);
-
-    for line in raw_info.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(pos) = line.find('#') {
-            let cmd = line[..pos].trim_end();
-            let desc = line[pos..].trim();
-            table.add_row(vec![
-                Cell::new(cmd).fg(Color::Cyan),
-                Cell::new(desc).fg(Color::DarkGrey),
-            ]);
-        } else {
-            table.add_row(vec![
-                Cell::new(line).fg(Color::Cyan),
-                Cell::new(""),
-            ]);
-        }
+    let out_path = out_path_opt.unwrap_or(&default_out);
+    if let Err(e) = fs::write(out_path, &decrypted_bytes) {
+        println!("❌ 寫入解密檔案失敗: {}", e);
+        return;
     }
 
-    println!("{}", table);
+    println!(
+        "✨ 解密成功！已還原一層封裝至: {} (大小: {:.2} KB)",
+        out_path,
+        decrypted_bytes.len() as f64 / 1024.0
+    );
 }
 
 fn main() {
@@ -2337,140 +1452,564 @@ fn main() {
         .iter()
         .any(|arg| arg == "-v" || arg == "-vv" || arg == "--verbose");
 
-    // 🛡️ 守衛：-i 不可搭配任何其他參數（防誤觸）
-    let has_i = args.iter().skip(1).any(|a| {
-        a == "-i" || a == "--init" || (a.starts_with('-') && !a.starts_with("--") && a.contains('i'))
-    });
-    if has_i {
-        if args.len() == 2 && args[1] == "-i" {
-            run_init_wizard();
-            return;
-        } else {
-            println!("❌ 錯誤：-i（系統重新配置）不可與任何其他參數搭配使用！");
-            println!("💡 為防止誤觸，請單獨輸入: a -i");
-            return;
+    // ✨ 0. Web 網頁端管理引擎 (-w / --web / web)
+    if args.len() > 1 && (args[1] == "-w" || args[1] == "--web" || args[1] == "web") {
+        let mut sub_action: Option<&str> = None;
+        let mut port_opt: Option<&str> = None;
+        let mut no_open = false;
+        let mut i = 2;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--no-open" {
+                no_open = true;
+            } else if arg == "--port" || arg == "-P" {
+                if i + 1 < args.len() {
+                    port_opt = Some(args[i + 1].as_str());
+                    i += 1;
+                }
+            } else if let Some(val) = arg.strip_prefix("--port=") {
+                port_opt = Some(val);
+            } else if arg == "stop" || arg == "status" || arg == "start" {
+                sub_action = Some(arg);
+            } else if arg.chars().all(|c| c.is_ascii_digit()) && !arg.is_empty() {
+                port_opt = Some(arg);
+            }
+            i += 1;
         }
+        handle_web_command(sub_action, port_opt, no_open);
+        return;
     }
 
-    // 🌟 偵測標準輸入是否有「管道（Pipe）」串流注入資料 (如 cat file | a)
-    let mut piped_input = String::new();
-    let has_pipe = if io::stdin().is_terminal() {
-        false
-    } else {
-        use std::os::unix::io::AsRawFd;
-        let fd = io::stdin().as_raw_fd();
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
+    // ✨ 1. 新增功能：a -p 檔案加密（支援普通文本、.gpg 巢狀多層加密、密碼防窮舉加固與直接上傳）
+    if args.len() > 1 && (args[1] == "-p" || args[1] == "--protect" || args[1] == "protect") {
+        handle_protect_command(&args, verbose);
+        return;
+    }
+
+    // ✨ 2. 檔案解密還原：a -x 或 a --decrypt
+    if args.len() > 1 && (args[1] == "-x" || args[1] == "--decrypt") {
+        handle_decrypt_command(&args);
+        return;
+    }
+
+    // ✨ 2.5 倉庫修改歷史記錄抹除與全新遷移 (--migrate-repo / --clean-slate / --new-repo)
+    if args.len() > 1
+        && (args[1] == "--migrate-repo"
+            || args[1] == "--clean-slate"
+            || args[1] == "--new-repo")
+    {
+        handle_migrate_repo_command(&args, verbose);
+        return;
+    }
+
+    // ✨ 2.6 遠端檔案在位套殼加密 (--remote-encrypt / --encapsulate-remote / a -p --remote)
+    if args.len() > 1
+        && (args[1] == "--remote-encrypt"
+            || args[1] == "--encapsulate-remote"
+            || (args[1] == "-p" && args.iter().any(|a| a == "--remote")))
+    {
+        handle_remote_encrypt_command(&args, verbose);
+        return;
+    }
+
+    // ✨ 2.7 刪除遠端 Gist 檔案 (--rm-remote / --delete-remote)
+    if args.len() > 1 && (args[1] == "--rm-remote" || args[1] == "--delete-remote") {
+        if args.len() < 3 {
+            println!("❌ 錯誤：請指定欲自遠端刪除之檔案名稱。範例: a --rm-remote config.dae");
+            return;
+        }
+        let target_file = &args[2];
+        let token = match get_github_token(verbose) {
+            Ok(t) => t,
+            Err(e) => {
+                println!("❌ 錯誤：{}", e);
+                return;
+            }
         };
-        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
-        if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            io::stdin().read_to_string(&mut piped_input).is_ok() && !piped_input.trim().is_empty()
-        } else {
-            false
+        match delete_gist_file(target_file, &token, verbose) {
+            Ok(_) => paint_line(&format!("🗑️ 已成功自遠端 Gist 刪除檔案: {}", target_file), TerminalColor::Green),
+            Err(e) => println!("{}", e),
         }
-    };
-
-    // 💡 幫助說明查詢：a help / a -h / a --help
-    if args.len() >= 2 && (args[1] == "help" || args[1] == "-h" || args[1] == "--help") {
-        print_usage_table();
         return;
     }
 
-    // ✨ 無參數且無管道輸入：展示系統狀態儀表板與簡潔命令規範 (立即響應，絕不自動阻塞彈出引導精靈)
-    if args.len() < 2 && !has_pipe {
-        let current_key =
-            GameConfig::get_gpg_user_id().unwrap_or_else(|_| "未配置 (嚴格鎖定 GPG)".to_string());
-        let current_gist = GameConfig::get_gist_id().unwrap_or_else(|_| "未配置".to_string());
-        let secrets_dir = GameConfig::get_secrets_dir();
-        let ledger = a::ledger::load_ledger();
-
-        let mut table = Table::new();
-        table.load_preset(NOTHING);
-        table.add_row(vec![
-            Cell::new("📂 存儲目錄 :").fg(Color::Cyan),
-            Cell::new(note_dir.to_str().unwrap_or("")),
-        ]);
-        table.add_row(vec![
-            Cell::new("🔒 隱私隔離 :").fg(Color::Cyan),
-            Cell::new(secrets_dir.join("token.gpg").to_str().unwrap_or("")),
-        ]);
-        table.add_row(vec![
-            Cell::new("🔑 GPG 金鑰 :").fg(Color::Cyan),
-            Cell::new(&current_key),
-        ]);
-        table.add_row(vec![
-            Cell::new("🌐 Gist ID  :").fg(Color::Cyan),
-            Cell::new(&current_gist),
-        ]);
-        table.add_row(vec![
-            Cell::new("📜 金鑰歸檔 :").fg(Color::Cyan),
-            Cell::new(format!("已收錄 {} 筆加密檔案審計記錄", ledger.records.len())),
-        ]);
-        table.add_row(vec![
-            Cell::new("⚡ 架構核心 :").fg(Color::Cyan),
-            Cell::new("Rust 原生核心 (鎖定 GPG) + JS 網頁管理引擎"),
-        ]);
-        println!("🛡️  Cyber-NOte 機密記事與金鑰加密系統 · 系統狀態");
-        println!("{}", table);
-        print_usage_table();
+    // ✨ 3. 金鑰審計記錄簿：a -k / a --ledger / a --keys / a --key-ledger
+    if args.len() > 1
+        && (args[1] == "-k"
+            || args[1] == "--ledger"
+            || args[1] == "--keys"
+            || args[1] == "--key-ledger")
+    {
+        print_ledger_table();
         return;
     }
 
-    // 檢查已廢除的長參數提示
-    for arg in args.iter().skip(1) {
-        if arg == "--web" {
-            // 兼容舊習慣：自動無縫轉為短指令 -w，絕不報錯
-            continue;
-        }
-        if arg.starts_with("--") && arg != "--verbose" {
-            println!("⚠️ 警告：長參數「{}」已廢除！", arg);
-            println!("💡 請使用短參數組合，請參閱: a");
+    // ✨ 4. 單獨修改目錄：a --set-dir [路徑]
+    if args.len() > 1 && (args[1] == "--set-dir" || args[1] == "-dir" || args[1] == "--dir") {
+        if args.len() < 3 {
+            println!("❌ 錯誤：請提供目標目錄路徑。範例: a --set-dir ~/MyNotes");
             return;
         }
+        let target_dir = &args[2];
+        match GameConfig::set_persistent_dir(target_dir) {
+            Ok(p) => println!("✨ 機密文檔存儲目錄已切換為: {:?}", p),
+            Err(e) => println!("❌ 切換目錄失敗: {}", e),
+        }
+        return;
     }
 
-    // 解析所有出現的 short flags 字符
-    let mut flags_set = std::collections::HashSet::new();
-    for arg in args.iter().skip(1) {
-        if arg == "--web" {
-            flags_set.insert('w');
-        } else if arg.starts_with('-') && !arg.starts_with("--") {
-            // 排除 -r1, -r1-100 這類直接帶數字的行刪除語法
-            if arg.starts_with("-r") && arg.len() > 2 && arg.chars().nth(2).map(|c| c.is_ascii_digit()).unwrap_or(false) {
-                flags_set.insert('r');
+    // ✨ 5. 手動觸發系統配置精靈
+    if args.len() > 1 && (args[1] == "--init" || args[1] == "-i" || args[1] == "init") {
+        run_init_wizard();
+        return;
+    }
+
+    // ✨ 6. 查看文檔閱覽 (-a / --all)
+    if args.len() > 1 && (args[1] == "-a" || args[1] == "--all") {
+        if args.len() == 2 || (args.len() == 3 && verbose) {
+            if let Ok(raw_content) = read_note(default_file_str) {
+                print_content_colored(&raw_content);
+            } else {
+                println!("📂 本地尚未檢測到本年度機密文檔記錄。");
+            }
+        } else {
+            let target_input = args
+                .iter()
+                .skip(2)
+                .find(|&a| a != "-v" && a != "-vv" && a != "--verbose")
+                .unwrap();
+
+            if target_input.starts_with("./")
+                || target_input.starts_with("../")
+                || target_input.starts_with("/")
+            {
+                let local_path = Path::new(target_input);
+                if let Ok(raw_content) = fs::read_to_string(local_path) {
+                    print_content_colored(&raw_content);
+                } else {
+                    println!("📂 本地找不到指定的檔案或為非純文字檔案：{}", target_input);
+                }
+            } else {
+                let remote_filename = if target_input.len() == 4
+                    && target_input.chars().all(|c| c.is_ascii_digit())
+                {
+                    format!("{}.note.gpg", target_input)
+                } else {
+                    target_input.clone()
+                };
+
+                match get_github_token(verbose) {
+                    Ok(token) => {
+                        println!(
+                            "☁️  [雲端同步] 正在從 Gist 獲取【{}】...",
+                            remote_filename
+                        );
+                        match fetch_from_gist(&remote_filename, &token, verbose) {
+                            Ok(remote_content) => {
+                                print_content_colored(&remote_content);
+                            }
+                            Err(e) => println!("⚠️ 雲端獲取失敗: {}", e),
+                        }
+                    }
+                    Err(e) => println!("❌ 錯誤：{}", e),
+                }
+            }
+        }
+        return;
+    }
+
+    // ✨ 7. 雲端同步 (-s / --sync)
+    if args.len() > 1 && (args[1] == "-s" || args[1] == "--sync") {
+        let timer = Instant::now();
+        let is_raw = args.iter().any(|arg| arg == "--raw" || arg == "-u");
+        let custom_path_opt = args.iter().skip(2).find(|&arg| {
+            arg != "--raw" && arg != "-u" && arg != "-v" && arg != "-vv" && arg != "--verbose"
+        });
+
+        let (payload_to_send, remote_filename) = if let Some(custom_path) = custom_path_opt {
+            let path_obj = Path::new(custom_path);
+            if !path_obj.exists() {
+                println!("❌ 錯誤：找不到指定的檔案路徑 -> {}", custom_path);
+                return;
+            }
+
+            println!("📦 [1/4 讀取] 正在讀取本地檔案【{}】...", custom_path);
+            let custom_bytes = match fs::read(custom_path) {
+                Ok(bytes) => {
+                    println!(
+                        "  ↳ 檔案讀取完畢，大小: {:.2} KB ({} Bytes)",
+                        bytes.len() as f64 / 1024.0,
+                        bytes.len()
+                    );
+                    bytes
+                }
+                Err(e) => {
+                    println!("❌ 讀取自訂檔案失敗: {}", e);
+                    return;
+                }
+            };
+
+            let file_stem = match path_obj.file_name() {
+                Some(name) => name.to_str().unwrap_or("file"),
+                None => "file",
+            };
+
+            if is_raw {
+                match String::from_utf8(custom_bytes) {
+                    Ok(valid_text) => {
+                        println!("📄 [2/4 模式] 以明文模式傳輸【{}】...", file_stem);
+                        (valid_text, file_stem.to_string())
+                    }
+                    Err(_) => {
+                        println!(
+                            "❌ 錯誤：該檔案包含二進位資料，無法以明文模式傳輸。請去除 -u 旗標以加密模式上傳！"
+                        );
+                        return;
+                    }
+                }
+            } else {
+                let gpg_user_id = match GameConfig::get_gpg_user_id() {
+                    Ok(id) => id,
+                    Err(e) => {
+                        println!("❌ {}", e);
+                        return;
+                    }
+                };
+                println!(
+                    "🔐 [2/4 加密] 正在調用 GPG 金鑰 [{}] 封裝為 ASCII Armor 密文...",
+                    gpg_user_id
+                );
+                let gpg_start = Instant::now();
+                let encrypted = match encrypt_with_gpg(&custom_bytes, &gpg_user_id) {
+                    Ok(c) => {
+                        println!(
+                            "  ↳ GPG 封裝完成，耗時: {:?}，密文大小: {:.2} KB",
+                            gpg_start.elapsed(),
+                            c.len() as f64 / 1024.0
+                        );
+                        c
+                    }
+                    Err(e) => {
+                        println!("⚠️ 加密檔案失敗: {}", e);
+                        return;
+                    }
+                };
+                let remote_name = format!("{}.gpg", file_stem);
+
+                // 記錄至金鑰歸檔簿
+                let _ = record_ledger_entry(
+                    &remote_name,
+                    custom_path,
+                    &gpg_user_id,
+                    "GPG_PUBLIC_KEY",
+                    0,
+                    calculate_gpg_layer(&remote_name),
+                    encrypted.as_bytes(),
+                    "外部檔案加密同步",
+                );
+
+                (encrypted, remote_name)
+            }
+        } else {
+            let note_content = match read_note(default_file_str) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("❌ 讀取本地機密文檔失敗: {}", e);
+                    return;
+                }
+            };
+            (note_content, format!("{}.note.gpg", current_year))
+        };
+
+        match get_github_token(verbose) {
+            Ok(token) => {
+                println!(
+                    "🚀 [3/4 傳輸] 正在將【{}】推送至雲端 Gist 倉庫...",
+                    remote_filename
+                );
+                match sync_to_gist(&payload_to_send, &remote_filename, &token, verbose) {
+                    Ok(_) => println!("☁️  [GitHub] 同步完成！全流程耗時: {:?}", timer.elapsed()),
+                    Err(e) => println!("⚠️  [GitHub] 傳輸失敗: {}", e),
+                }
+            }
+            Err(e) => println!("❌ 錯誤：{}", e),
+        }
+        return;
+    }
+
+    // ✨ 8. 列出雲端檔案 (-l / --list)
+    if args.len() > 1 && (args[1] == "-l" || args[1] == "--list") {
+        match get_github_token(verbose) {
+            Ok(token) => {
+                println!("📡 [雲端檢索] 正在掃描 GitHub Gist 倉庫檔案清單...");
+                match list_gist_files(&token, verbose) {
+                    Ok(files) => {
+                        println!("📋 雲端現有密文包裹清單 (共 {} 個)：", files.len());
+                        println!("------------------------------------------------------------");
+                        for file in files {
+                            paint_line(&format!("📦 {}", file), TerminalColor::Cyan);
+                        }
+                        println!("------------------------------------------------------------");
+                        println!(
+                            "💡 下載密文: 'a -d [檔名]' | 下載並解密: 'a -d [檔名] -x'"
+                        );
+                    }
+                    Err(e) => println!("⚠️ 獲取清單失敗: {}", e),
+                }
+            }
+            Err(e) => println!("❌ 錯誤：{}", e),
+        }
+        return;
+    }
+
+    // ✨ 9. 雲端下載與自動解密還原 (-d / -x / --decrypt / --all / -o)
+    if args.len() > 1 && (args[1] == "-d" || args[1] == "--download") {
+        let should_decrypt = args.iter().any(|arg| arg == "-x" || arg == "--decrypt");
+        let is_all = args.iter().skip(2).any(|arg| arg == "--all" || arg == "-a");
+
+        // 解析 -o / --out / --output 參數
+        let mut out_path_opt: Option<String> = None;
+        let mut skip_next = false;
+        for (i, arg) in args.iter().enumerate() {
+            if i < 2 {
                 continue;
             }
-            for c in arg[1..].chars() {
-                flags_set.insert(c);
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if arg == "-o" || arg == "--out" || arg == "--output" {
+                if i + 1 < args.len() {
+                    out_path_opt = Some(args[i + 1].clone());
+                    skip_next = true;
+                }
             }
         }
-    }
 
-    // 🌟 1. Web 網頁管理引擎：a -w (兼容 a --web)
-    if flags_set.contains(&'w') || args.iter().skip(1).any(|a| a == "--web") {
-        let port_opt = args
-            .iter()
-            .skip(1)
-            .find(|&a| a.chars().all(|c| c.is_ascii_digit()))
-            .map(|s| s.as_str());
-        handle_web_command(port_opt);
+        let token = match get_github_token(verbose) {
+            Ok(t) => t,
+            Err(e) => {
+                println!("❌ 錯誤：{}", e);
+                return;
+            }
+        };
+
+        // 🌟 支援 a -d --all (批量下載 Gist 倉庫全部檔案)
+        if is_all {
+            println!("📡 [雲端檢索] 正在掃描 GitHub Gist 倉庫檔案清單以進行批量下載...");
+            let files = match list_gist_files(&token, verbose) {
+                Ok(f) => f,
+                Err(e) => {
+                    println!("⚠️ 獲取清單失敗: {}", e);
+                    return;
+                }
+            };
+
+            if files.is_empty() {
+                println!("ℹ️ 雲端 Gist 倉庫目前無任何檔案。");
+                return;
+            }
+
+            let target_dir: PathBuf = if let Some(ref out_dir_str) = out_path_opt {
+                PathBuf::from(out_dir_str)
+            } else {
+                note_dir.clone()
+            };
+            let _ = fs::create_dir_all(&target_dir);
+
+            println!(
+                "☁️  [雲端同步] 開始批量下載 Gist 全部檔案 (共 {} 個) 至 {:?}...",
+                files.len(),
+                target_dir
+            );
+
+            let mut success_count = 0;
+            for (idx, file_name) in files.iter().enumerate() {
+                let local_file_name = if should_decrypt && file_name.ends_with(".gpg") {
+                    file_name.strip_suffix(".gpg").unwrap().to_string()
+                } else {
+                    file_name.clone()
+                };
+                let target_file_path = target_dir.join(&local_file_name);
+
+                match fetch_from_gist(file_name, &token, verbose) {
+                    Ok(encrypted_content) => {
+                        if should_decrypt {
+                            match decrypt_bytes_with_gpg(&encrypted_content, None) {
+                                Ok(decrypted_bytes) => {
+                                    if fs::write(&target_file_path, &decrypted_bytes).is_ok() {
+                                        println!(
+                                            "  [{}/{}] ✨ 已解密還原: {:?} ({:.2} KB)",
+                                            idx + 1,
+                                            files.len(),
+                                            target_file_path,
+                                            decrypted_bytes.len() as f64 / 1024.0
+                                        );
+                                        success_count += 1;
+                                    } else {
+                                        println!(
+                                            "  [{}/{}] ⚠️ 寫入磁碟失敗: {:?}",
+                                            idx + 1,
+                                            files.len(),
+                                            target_file_path
+                                        );
+                                    }
+                                }
+                                Err(e) => println!(
+                                    "  [{}/{}] ⚠️ 解密失敗 ({}): {}",
+                                    idx + 1,
+                                    files.len(),
+                                    file_name,
+                                    e
+                                ),
+                            }
+                        } else {
+                            if fs::write(&target_file_path, &encrypted_content).is_ok() {
+                                println!(
+                                    "  [{}/{}] ✨ 已下載: {:?} ({:.2} KB)",
+                                    idx + 1,
+                                    files.len(),
+                                    target_file_path,
+                                    encrypted_content.len() as f64 / 1024.0
+                                );
+                                success_count += 1;
+                            } else {
+                                println!(
+                                    "  [{}/{}] ⚠️ 寫入磁碟失敗: {:?}",
+                                    idx + 1,
+                                    files.len(),
+                                    target_file_path
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => println!(
+                        "  [{}/{}] ⚠️ 下載失敗 ({}): {}",
+                        idx + 1,
+                        files.len(),
+                        file_name,
+                        e
+                    ),
+                }
+            }
+
+            println!(
+                "\n✨ 全部下載完成！共成功下載 {}/{} 個檔案至: {:?}",
+                success_count,
+                files.len(),
+                target_dir
+            );
+            return;
+        }
+
+        // 🌟 單檔案下載（支援 -o 自訂檔名與 ./ 下載至本地工作目錄）
+        let mut raw_target_opt: Option<String> = None;
+        let mut i = 2;
+        while i < args.len() {
+            let a = &args[i];
+            if a == "-o" || a == "--out" || a == "--output" {
+                i += 2;
+                continue;
+            }
+            if a == "-x" || a == "--decrypt" || a == "-v" || a == "-vv" || a == "--verbose" {
+                i += 1;
+                continue;
+            }
+            if !a.starts_with('-') && raw_target_opt.is_none() {
+                raw_target_opt = Some(a.clone());
+            }
+            i += 1;
+        }
+
+        let raw_target = match raw_target_opt {
+            Some(t) => t,
+            None => current_year.clone(),
+        };
+
+        let remote_file_name =
+            if raw_target.len() == 4 && raw_target.chars().all(|c| c.is_ascii_digit()) {
+                format!("{}.note.gpg", raw_target)
+            } else {
+                raw_target.clone()
+            };
+
+        let local_file_name = if should_decrypt && remote_file_name.ends_with(".gpg") {
+            remote_file_name.strip_suffix(".gpg").unwrap().to_string()
+        } else {
+            remote_file_name.clone()
+        };
+
+        // 決定本地目標路徑：
+        // 若有 -o 參數，以 -o 為準（如 a -d 1.txt -o ./1.txt 或 -o ./ 存到當前目錄）
+        let target_local_path: PathBuf = if let Some(ref out_path_str) = out_path_opt {
+            let p = Path::new(out_path_str);
+            if out_path_str.ends_with('/') || p.is_dir() {
+                p.join(&local_file_name)
+            } else {
+                PathBuf::from(out_path_str)
+            }
+        } else if raw_target.starts_with("./")
+            || raw_target.starts_with("../")
+            || raw_target.starts_with('/')
+        {
+            PathBuf::from(&raw_target)
+        } else {
+            note_dir.join(&local_file_name)
+        };
+
+        if let Some(parent) = target_local_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let target_local_str = target_local_path.to_str().unwrap_or(&local_file_name);
+
+        println!("☁️  [雲端同步] 正在從 Gist 請求【{}】...", remote_file_name);
+        match fetch_from_gist(&remote_file_name, &token, verbose) {
+            Ok(encrypted_content) => {
+                if should_decrypt {
+                    println!("🔓 正在調用 GPG 進行解密還原...");
+                    match decrypt_bytes_with_gpg(&encrypted_content, None) {
+                        Ok(decrypted_bytes) => {
+                            if fs::write(&target_local_path, &decrypted_bytes).is_ok() {
+                                println!(
+                                    "✨ 檔案已成功解密還原至: {} (大小: {:.2} KB)",
+                                    target_local_str,
+                                    decrypted_bytes.len() as f64 / 1024.0
+                                );
+                            } else {
+                                println!("⚠️ 寫入本地磁碟失敗: {}", target_local_str);
+                            }
+                        }
+                        Err(e) => println!("⚠️ 解密失敗: {}", e),
+                    }
+                } else {
+                    if fs::write(&target_local_path, &encrypted_content).is_ok() {
+                        println!(
+                            "✨ 密文包裹已成功下載至: {} (大小: {:.2} KB)",
+                            target_local_str,
+                            encrypted_content.len() as f64 / 1024.0
+                        );
+                    } else {
+                        println!("⚠️ 寫入本地磁碟失敗: {}", target_local_str);
+                    }
+                }
+            }
+            Err(e) => println!("⚠️ 下載失敗: {}", e),
+        }
         return;
     }
 
-    // 🌟 2. 行級過濾刪除：a -r1 / a -r 1 / a -r1-100 / a -r 1-100 / a -r [關鍵字]
-    let has_remove_line = args.iter().skip(1).any(|a| a.starts_with("-r"));
-    if has_remove_line {
-        let target_expr = if args.len() > 1 && args[1] == "-r" {
+    // ✨ 10. 刪除特定行數或關鍵字 (-r)
+    if args.len() > 1 && (args[1].starts_with("-r") || args[1] == "--remove") {
+        let target_expr = if args[1] == "-r" || args[1] == "--remove" {
             if args.len() < 3 {
                 println!("❌ 錯誤：請提供欲刪除的行號或關鍵字。");
                 return;
             }
             args[2].clone()
         } else {
-            let r_arg = args.iter().skip(1).find(|a| a.starts_with("-r")).unwrap();
-            r_arg[2..].to_string()
+            args[1][2..].to_string()
         };
 
         let encrypted_old = match read_note(default_file_str) {
@@ -2611,242 +2150,147 @@ fn main() {
         return;
     }
 
-    // 🌟 3. 重命名：a -m [文件名] [新文件名]
-    if flags_set.contains(&'m') {
-        handle_rename_command(&args, verbose);
-        return;
-    }
-
-    // 🌟 4. 刪除檔案/遠端檔案：a -f [文件名]
-    if flags_set.contains(&'f') && !flags_set.contains(&'t') {
-        handle_delete_repo_command(&args, verbose);
-        return;
-    }
-
-    // 🌟 5. 創建新文件：a -n [文件名] [文件內容]
-    if flags_set.contains(&'n') {
-        handle_new_repo_command(&args, verbose);
-        return;
-    }
-
-    // 🌟 6. TOTP 雙重認證：a -t / a -t [標籤] / a -t [標籤] [密鑰]
-    if flags_set.contains(&'t') {
-        handle_totp_command(&args, verbose);
-        return;
-    }
-
-    // 🌟 7. 操作全部：a -b / a -bs / a -bd
-    if flags_set.contains(&'b') {
-        let has_s = flags_set.contains(&'s');
-        let has_d = flags_set.contains(&'d');
-
-        if has_s {
-            println!("🚀 [操作全部] 正在推送本地檔案目錄全部文件，覆蓋遠端 Gist 倉庫...");
-            let mut sync_args = vec!["a".to_string(), "-s".to_string(), "-b".to_string()];
-            if flags_set.contains(&'u') {
-                sync_args.push("-u".to_string());
-            }
-            handle_sync_command(&sync_args, verbose);
-            return;
-        } else if has_d {
-            println!("🚀 [操作全部] 正在拉取遠端 Gist 全部文件，覆蓋本地檔案目錄...");
-            let mut dl_args = vec!["a".to_string(), "-d".to_string(), "-b".to_string()];
-            if flags_set.contains(&'x') {
-                dl_args.push("-x".to_string());
-            }
-            handle_download_command(&dl_args, verbose);
-            return;
-        } else {
-            println!("🛡️ Cyber-NOte 全部檔案批次操作 (-b):");
-            println!("  a -bs    推送本地檔案目錄全部文件，覆蓋遠端 Gist 倉庫");
-            println!("  a -bd    拉取遠端 Gist 全部文件，覆蓋本地檔案目錄");
-            return;
-        }
-    }
-
-    // 🌟 8. 年度機密檔案：a -a / a -aes / a -aus
-    if flags_set.contains(&'a') {
-        if flags_set.contains(&'s') {
-            if flags_set.contains(&'u') {
-                println!("🚀 [年度機密檔案] 以明文模式推送至遠端 Gist 倉庫...");
-                let sync_args = vec!["a".to_string(), "-s".to_string(), "-u".to_string()];
-                handle_sync_command(&sync_args, verbose);
-            } else {
-                println!("🚀 [年度機密檔案] 以加密模式推送至遠端 Gist 倉庫...");
-                let sync_args = vec!["a".to_string(), "-s".to_string()];
-                handle_sync_command(&sync_args, verbose);
-            }
-            return;
-        } else {
-            // 解密並列印今年度機密文檔 (或指定路徑)
-            if args.len() == 2 || (args.len() == 3 && verbose) {
-                if let Ok(raw_content) = read_note(default_file_str) {
-                    print_content_colored(&raw_content);
-                } else {
-                    println!("📂 本地尚未檢測到本年度機密文檔記錄。");
-                }
-            } else {
-                let target_input = args
-                    .iter()
-                    .skip(2)
-                    .find(|&a| a != "-v" && a != "-vv" && a != "--verbose")
-                    .unwrap_or(&args[1]);
-
-                if target_input.starts_with("./")
-                    || target_input.starts_with("../")
-                    || target_input.starts_with("/")
-                {
-                    let local_path = Path::new(target_input);
-                    if let Ok(raw_content) = fs::read_to_string(local_path) {
-                        print_content_colored(&raw_content);
-                    } else {
-                        println!("📂 本地找不到指定的檔案或為非純文字檔案：{}", target_input);
-                    }
-                } else {
-                    let remote_filename = if target_input.len() == 4
-                        && target_input.chars().all(|c| c.is_ascii_digit())
-                    {
-                        format!("{}.note.gpg", target_input)
-                    } else {
-                        target_input.clone()
-                    };
-
-                    match get_github_token(verbose) {
-                        Ok(token) => {
-                            println!(
-                                "☁️  [雲端同步] 正在從 Gist 獲取【{}】...",
-                                remote_filename
-                            );
-                            match fetch_from_gist(&remote_filename, &token, verbose) {
-                                Ok(remote_content) => {
-                                    print_content_colored(&remote_content);
-                                }
-                                Err(e) => println!("⚠️ 雲端獲取失敗: {}", e),
-                            }
-                        }
-                        Err(e) => println!("❌ 錯誤：{}", e),
-                    }
-                }
-            }
-            return;
-        }
-    }
-
-    // 🌟 9. 雲端推送與檢索清單：a -s / a -l / a -sl / a -se / a -es
-    let has_s = flags_set.contains(&'s');
-    let has_l = flags_set.contains(&'l');
-    if has_s && has_l {
-        handle_sync_command(&args, verbose);
-        println!();
-        handle_list_and_ledger_command(verbose);
-        return;
-    }
-    if has_s {
-        handle_sync_command(&args, verbose);
-        return;
-    }
-    if has_l {
-        handle_list_and_ledger_command(verbose);
-        return;
-    }
-
-    // 🌟 10. 下載：a -d [文件名] (支援 -o 與 -x)
-    if flags_set.contains(&'d') {
-        handle_download_command(&args, verbose);
-        return;
-    }
-
-    // 🌟 11. 金鑰審計清單：a -k
-    if flags_set.contains(&'k') {
-        a::ledger::print_ledger_table();
-        return;
-    }
-
-    // 🌟 12. 對稱 S2K 密碼防窮舉加密：a -p [密碼] [檔案]
-    if flags_set.contains(&'p') {
-        handle_encrypt_command(&args, verbose);
-        return;
-    }
-
-    // 🌟 13. 強制加密模式（本地）：a -e [文件名]
-    if flags_set.contains(&'e') {
-        handle_encrypt_command(&args, verbose);
-        return;
-    }
-
-    // 🌟 14. 解密一層加密封裝（本地）：a -x [文件名]
-    if flags_set.contains(&'x') {
-        handle_decrypt_command(&args);
-        return;
-    }
-
-    // ✨ 15. 若第一個參數不是以 - 開頭，且無相應短旗標，則視為寫入新筆記內容
-    if !args[1].starts_with('-') || has_pipe {
-        let new_note = if has_pipe {
-            if args.len() > 1 && !args[1].starts_with('-') {
-                format!("{}\n{}", args[1..].join(" "), piped_input.trim_end())
-            } else {
-                piped_input.trim_end().to_string()
-            }
-        } else {
-            args[1..].join(" ")
+    // 🌟 偵測標準輸入是否有「管道（Pipe）」串流注入資料 (如 cat file | a)
+    let mut piped_input = String::new();
+    let has_pipe = if io::stdin().is_terminal() {
+        false
+    } else {
+        use std::os::unix::io::AsRawFd;
+        let fd = io::stdin().as_raw_fd();
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
         };
+        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            io::stdin().read_to_string(&mut piped_input).is_ok() && !piped_input.trim().is_empty()
+        } else {
+            false
+        }
+    };
 
-        let mut existing_content = String::new();
-        if let Ok(encrypted_old) = read_note(default_file_str) {
-            if let Ok(decrypted_old) = decrypt_with_gpg(&encrypted_old) {
-                existing_content = decrypted_old;
-            } else {
-                println!("⚠️  [解密異常] 無法解密舊文檔內容，終止操作以維護數據安全。");
-                return;
-            }
+    // ✨ 11. 無參數且無管道輸入：展示系統狀態儀表板
+    if args.len() < 2 && !has_pipe {
+        if !GameConfig::is_configured() && io::stdin().is_terminal() {
+            println!("👋 檢測到系統尚未完成金鑰鎖定，正在啟動引導精靈...");
+            run_init_wizard();
+            return;
         }
 
-        if !existing_content.is_empty() && !existing_content.ends_with('\n') {
-            existing_content.push('\n');
+        let current_key =
+            GameConfig::get_gpg_user_id().unwrap_or_else(|_| "未配置 (嚴格鎖定 GPG)".to_string());
+        let current_gist = GameConfig::get_gist_id().unwrap_or_else(|_| "未配置".to_string());
+        let secrets_dir = GameConfig::get_secrets_dir();
+        let ledger = a::ledger::load_ledger();
+
+        println!("┌────────────────────────────────────────────────────────────┐");
+        println!("│ 🛡️  Cyber-NOte 機密記事與金鑰加密系統 · 系統狀態            │");
+        println!("├────────────────────────────────────────────────────────────┤");
+        println!("│ 📂 存儲目錄 : {:<44} │", note_dir.to_str().unwrap_or(""));
+        println!("│ 🔒 隱私隔離 : {:<44} │", secrets_dir.join("token.gpg").to_str().unwrap_or(""));
+        println!("│ 🔑 GPG 金鑰 : {:<44} │", current_key);
+        println!("│ 🌐 Gist ID  : {:<44} │", current_gist);
+        println!(
+            "│ 📜 金鑰歸檔 : {:<44} │",
+            format!("已收錄 {} 筆加密檔案審計記錄", ledger.records.len())
+        );
+        println!(
+            "│ ⚡ 架構核心 : {:<44} │",
+            "Rust 原生核心 (鎖定 GPG) + JS 網頁管理引擎"
+        );
+        println!("└────────────────────────────────────────────────────────────┘");
+        println!("用法: a [機密筆記內容/支援多行]   #追加寫入並整檔 GPG 鎖定公鑰加密");
+        println!("      cat 檔案 | a                 #【管道串流】直接吸納字串流加密追加");
+        println!("      a -p [檔案路徑]              #【檔案加密】加密普通檔案或 .gpg 巢狀多層加密");
+        println!("      a -p [檔案] --pass [密碼]    #【無密鑰防窮舉】S2K 65,011,712 輪密碼對稱加密");
+        println!("      a -p [檔案] -u               #【加密直傳】加密後直接上傳至雲端 Gist");
+        println!("      a -x [檔案路徑]              #【解密還原】還原一層加密封裝 (去 .gpg)");
+        println!("      a --migrate-repo [--delete-old] #【抹除歷史】建立全新 Gist 倉庫徹底銷毀舊歷史版本");
+        println!("      a -k 或 a --ledger           #【金鑰歸檔簿】查看檔案與金鑰審計清單");
+        println!("      a -a 或 a --all              #解密並列印今年度主機密文檔");
+        println!("      a -a ./[檔案]                #解密並列印【本地密文檔案】");
+        println!("      a -a [年份/檔名]             #即時檢索並列印雲端 Gist 文檔");
+        println!("      a -s 或 a --sync             #推送今年密文文檔至雲端 Gist (-v 檢視細節)");
+        println!("      a -s [檔案路徑]              #加密推送外部檔案至 Gist");
+        println!("      a -s -u [檔案路徑]           #以明文模式推送純文字檔案至 Gist");
+        println!("      a -l 或 a --list             #檢索雲端 Gist 倉庫全部檔案清單");
+        println!("      a -d --all                   #【批量下載】下載雲端 Gist 倉庫全部檔案至本地");
+        println!("      a -d [檔名] -o [目標路徑]     #【自訂下載】指定檔名/自訂路徑 (例: a -d 1.txt -o ./1.txt)");
+        println!("      a -d --all -o [目標目錄]      #下載全部檔案至自訂本地目錄 (例: a -d --all -o ./)");
+        println!("      a -d [年份/檔名]             #下載雲端密文包裹至本地 (保留 .gpg)");
+        println!("      a -d [檔名] -x               #下載並解密還原原始檔案 (去 .gpg)");
+        println!("      a -r1 或 a -r 1              #刪除【倒數第 1 行】");
+        println!("      a -r1-100 或 a -r 1-100      #刪除【倒數 1 至 100 行】");
+        println!("      a -r [關鍵字]                 #刪除包含該關鍵字的所有行");
+        println!("      a -w 或 a --web              #【網頁管理引擎】啟動 Web 視覺化管理後台 (--port [埠號] --no-open)");
+        println!("      a -w stop                    #關閉 Web 網頁管理引擎 (切換至待機狀態)");
+        println!("      a -w status                  #查詢 Web 網頁管理引擎運行狀態");
+        println!("      a --set-dir [新路徑]          #修改機密文檔本地存儲目錄");
+        println!("      a --init 或 a -i             #系統配置精靈 (支援 Enter 保留舊值)");
+        return;
+    }
+
+    // ✨ 12. 寫入新筆記（命令列參數與管道文字流）
+    let new_note = if has_pipe {
+        if args.len() > 1 {
+            format!("{}\n{}", args[1..].join(" "), piped_input.trim_end())
+        } else {
+            piped_input.trim_end().to_string()
         }
-        existing_content.push_str(&new_note);
+    } else {
+        args[1..].join(" ")
+    };
 
-        let gpg_user_id = match GameConfig::get_gpg_user_id() {
-            Ok(id) => id,
-            Err(e) => {
-                println!("❌ {}", e);
-                return;
-            }
-        };
+    let mut existing_content = String::new();
+    if let Ok(encrypted_old) = read_note(default_file_str) {
+        if let Ok(decrypted_old) = decrypt_with_gpg(&encrypted_old) {
+            existing_content = decrypted_old;
+        } else {
+            println!("⚠️  [解密異常] 無法解密舊文檔內容，終止操作以維護數據安全。");
+            return;
+        }
+    }
 
-        match encrypt_with_gpg(existing_content.as_bytes(), &gpg_user_id) {
-            Ok(new_encrypted_block) => {
-                if write_encrypted_note(default_file_str, &new_encrypted_block).is_ok() {
-                    let _ = record_ledger_entry(
-                        &format!("{}.note.gpg", current_year),
-                        default_file_str,
-                        &gpg_user_id,
-                        "GPG_PUBLIC_KEY",
-                        0,
-                        1,
-                        new_encrypted_block.as_bytes(),
-                        "年度主機密文檔追加寫入",
+    if !existing_content.is_empty() && !existing_content.ends_with('\n') {
+        existing_content.push('\n');
+    }
+    existing_content.push_str(&new_note);
+
+    let gpg_user_id = match GameConfig::get_gpg_user_id() {
+        Ok(id) => id,
+        Err(e) => {
+            println!("❌ {}", e);
+            return;
+        }
+    };
+
+    match encrypt_with_gpg(existing_content.as_bytes(), &gpg_user_id) {
+        Ok(new_encrypted_block) => {
+            if write_encrypted_note(default_file_str, &new_encrypted_block).is_ok() {
+                let _ = record_ledger_entry(
+                    &format!("{}.note.gpg", current_year),
+                    default_file_str,
+                    &gpg_user_id,
+                    "GPG_PUBLIC_KEY",
+                    0,
+                    1,
+                    new_encrypted_block.as_bytes(),
+                    "年度主機密文檔追加寫入",
+                );
+                if has_pipe {
+                    println!(
+                        "✨ 管道串流資料已成功以 GPG 鎖定公鑰加密追加至本地 {} 文檔！",
+                        current_year
                     );
-                    if has_pipe {
-                        println!(
-                            "✨ 管道串流資料已成功以 GPG 鎖定公鑰加密追加至本地 {} 文檔（純本地操作，未上傳）！",
-                            current_year
-                        );
-                    } else {
-                        println!(
-                            "✨ 機密筆記已成功以 GPG 鎖定公鑰加密追加至本地 {} 文檔（純本地操作，未上傳）！",
-                            current_year
-                        );
-                    }
-                    println!("💡 提示：上傳為手動行為，如需同步至雲端倉庫請執行: a -as");
+                } else {
+                    println!(
+                        "✨ 機密筆記已成功以 GPG 鎖定公鑰加密追加至本地 {} 文檔！",
+                        current_year
+                    );
                 }
             }
-            Err(e) => println!("⚠️ GPG 鎖定公鑰加密失敗: {}", e),
         }
-        return;
+        Err(e) => println!("⚠️ GPG 鎖定公鑰加密失敗: {}", e),
     }
-
-    println!("❌ 未知參數: {}", args[1]);
-    println!("💡 請輸入 'a' 檢視標準用法說明。");
 }

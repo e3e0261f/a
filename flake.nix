@@ -12,9 +12,16 @@
 
   outputs = { self, nixpkgs, flake-utils, rust-overlay, ... }:
     let
-      # 系統無關模組導出 (NixOS 與 Home Manager 模組)
-      nixosModule = import ./nix/nixos-module.nix;
-      homeManagerModule = import ./nix/home-manager-module.nix;
+      # 封裝模組使其在未手動掛載 overlay 時亦能直接使用 flake 內建之 Edition 2024 套件
+      nixosModule = { lib, pkgs, ... }: {
+        imports = [ ./nix/nixos-module.nix ];
+        services.cyber-note.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.a;
+      };
+
+      homeManagerModule = { lib, pkgs, ... }: {
+        imports = [ ./nix/home-manager-module.nix ];
+        programs.cyber-note.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.a;
+      };
     in
     {
       # 🛡️ 1. 全域 NixOS 模組輸出 (直接在 configuration.nix 的 imports 引入)
@@ -32,7 +39,7 @@
 
       # 🧩 3. Nixpkgs Overlay 輸出 (允許無縫覆蓋至 pkgs.cyber-note 與 pkgs.a)
       overlays.default = final: prev: {
-        cyber-note = final.callPackage ./nix/package.nix { };
+        cyber-note = self.packages.${final.stdenv.hostPlatform.system}.a;
         a = final.cyber-note;
       };
     }
@@ -41,7 +48,7 @@
       let
         pkgs = import nixpkgs {
           inherit system;
-          overlays = [ (import rust-overlay) self.overlays.default ];
+          overlays = [ (import rust-overlay) ];
         };
 
         # 確保 Rust 工具鏈支援 Edition 2024 (Rust 1.85+)
@@ -93,11 +100,11 @@
 
           buildInputs = [
             pkgs.openssl
+            pkgs.cacert
             pkgs.gnupg
             pkgs.pinentry-curses
             pkgs.git
             pkgs.nodejs_22
-            pkgs.nodePackages.npm
             pkgs.xdg-utils
           ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin (
             if pkgs ? darwin && pkgs.darwin ? apple_sdk then [
@@ -108,7 +115,7 @@
 
           shellHook = ''
             export RUST_SRC_PATH="${rustToolchain}/lib/rustlib/src/rust/library"
-            export PKG_CONFIG_PATH="${pkgs.openssl.dev}/lib/pkgconfig:$PKG_CONFIG_PATH"
+            export PKG_CONFIG_PATH="${pkgs.openssl.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
             echo ""
             echo "╔══════════════════════════════════════════════════════════════╗"
             echo "║    🛡️  Cyber-NOte · NixOS 100% 深度適配純淨開發環境          ║"
@@ -116,6 +123,7 @@
             echo "  🦀 Rust 工具鏈 : $(rustc --version)"
             echo "  🔐 GnuPG 版本  : $(gpg --version | head -n1)"
             echo "  🌐 Node.js     : $(node --version)"
+            echo "  💡 一鍵部署    : ./deploy.sh"
             echo "  💡 快速建置    : cargo build --release"
             echo "  🚀 測試運行    : cargo run -- --help"
             echo "  🌐 啟動網頁後台: cargo run -- --web"

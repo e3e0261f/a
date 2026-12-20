@@ -4,6 +4,8 @@ with lib;
 
 let
   cfg = config.services.cyber-note;
+  isDefaultUser = cfg.web.user == "cyber-note";
+  isDefaultDataDir = cfg.web.dataDir == "/var/lib/cyber-note";
 in {
   options.services.cyber-note = {
     enable = mkEnableOption "Cyber-NOte (a) 密碼學安全筆記與雲端同步系統";
@@ -31,6 +33,12 @@ in {
         description = "是否將 Cyber-NOte Web 網頁端管理後台註冊為 Systemd 常駐守護行程服務。";
       };
 
+      host = mkOption {
+        type = types.str;
+        default = "127.0.0.1";
+        description = "Cyber-NOte Web 儀表板監聽位址（預設僅綁定本機 127.0.0.1，如需區網存取請改為 0.0.0.0）。";
+      };
+
       port = mkOption {
         type = types.port;
         default = 3000;
@@ -45,14 +53,26 @@ in {
 
       user = mkOption {
         type = types.str;
-        default = "root";
-        description = "執行 Web 服務的使用者帳號。建議設定為平常登入的非 root 帳戶。";
+        default = "cyber-note";
+        description = "執行 Web 服務的使用者帳號。預設自動建立最小權限的 cyber-note 系統帳號，亦可指定為個人登入帳號。";
+      };
+
+      group = mkOption {
+        type = types.str;
+        default = "cyber-note";
+        description = "執行 Web 服務的群組名稱（搭配預設使用者自動建立）。";
       };
 
       dataDir = mkOption {
         type = types.str;
         default = "/var/lib/cyber-note";
-        description = "Cyber-NOte Web 服務的筆記工作目錄 (含 Gist 同步本機快取與金鑰資料)。";
+        description = "Cyber-NOte Web 服務的工作與狀態目錄。";
+      };
+
+      noteDir = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "選填：覆蓋筆記存儲目錄 (A_NOTE_DIR)。留空則使用 dataDir/notes 或設定檔預設值。";
       };
     };
   };
@@ -61,20 +81,39 @@ in {
     # 1. 注入全域系統指令：系統所有使用者皆可直接在終端執行 a 與 cyber-note
     environment.systemPackages = [ cfg.package ];
 
-    # 2. 自動配置 NixOS GPG 代理 (落實 100% 隨開即用)
+    # 2. 自動配置 NixOS GPG 代理 (嚴格遵循密碼學分離，不劫持 SSH agent)
     programs.gnupg.agent = mkIf cfg.enableGpgAgent {
       enable = true;
       pinentryPackage = mkDefault pkgs.pinentry-curses;
-      # Cyber-NOte 堅持密碼學分離，預設不劫持 SSH agent
       enableSSHSupport = mkDefault false;
     };
 
-    # 3. 防火牆放行設定
+    # 3. 最小權限系統使用者與群組 (僅於使用預設 cyber-note 帳號時自動建立)
+    users.users = mkIf (cfg.web.enable && isDefaultUser) {
+      cyber-note = {
+        isSystemUser = true;
+        group = cfg.web.group;
+        home = cfg.web.dataDir;
+        createHome = true;
+        description = "Cyber-NOte Web Management Engine service user";
+      };
+    };
+
+    users.groups = mkIf (cfg.web.enable && isDefaultUser && cfg.web.group == "cyber-note") {
+      cyber-note = { };
+    };
+
+    # 4. 自訂資料目錄建立權限 (當 dataDir 非預設 /var/lib/cyber-note 時)
+    systemd.tmpfiles.rules = mkIf (cfg.web.enable && !isDefaultDataDir) [
+      "d '${cfg.web.dataDir}' 0700 ${cfg.web.user} ${cfg.web.group} -"
+    ];
+
+    # 5. 防火牆放行設定
     networking.firewall.allowedTCPPorts = mkIf (cfg.web.enable && cfg.web.openFirewall) [
       cfg.web.port
     ];
 
-    # 4. Systemd 守護服務 (當 cfg.web.enable = true 時)
+    # 6. Systemd 守護服務 (當 cfg.web.enable = true 時)
     systemd.services.cyber-note-web = mkIf cfg.web.enable {
       description = "Cyber-NOte Web Management Engine Daemon";
       after = [ "network.target" ];
@@ -82,22 +121,32 @@ in {
 
       environment = {
         PORT = toString cfg.web.port;
-        NODE_ENV = "production";
+        CYBER_NOTE_BIND = cfg.web.host;
+      } // optionalAttrs isDefaultUser {
         HOME = cfg.web.dataDir;
+        XDG_DATA_HOME = cfg.web.dataDir;
+      } // optionalAttrs (cfg.web.noteDir != null) {
+        A_NOTE_DIR = cfg.web.noteDir;
       };
 
       serviceConfig = {
         Type = "simple";
         User = cfg.web.user;
         WorkingDirectory = cfg.web.dataDir;
-        ExecStart = "${cfg.package}/bin/a --web --port ${toString cfg.web.port}";
+        ExecStart = "${cfg.package}/bin/a --web --port ${toString cfg.web.port} --no-open";
         Restart = "on-failure";
         RestartSec = "5s";
-        StateDirectory = "cyber-note";
         ProtectSystem = "strict";
-        ProtectHome = "read-only";
-        ReadWritePaths = [ cfg.web.dataDir ];
         PrivateTmp = true;
+        NoNewPrivileges = true;
+        ReadWritePaths = [ cfg.web.dataDir ];
+      } // optionalAttrs isDefaultUser {
+        ProtectHome = "read-only";
+      } // optionalAttrs isDefaultDataDir {
+        StateDirectory = "cyber-note";
+        StateDirectoryMode = "0700";
+      } // optionalAttrs (isDefaultUser && cfg.web.group != "") {
+        Group = cfg.web.group;
       };
     };
   };

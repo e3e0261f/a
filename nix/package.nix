@@ -7,12 +7,14 @@
 , coreutils
 , which
 , xdg-utils
-, nodejs
+, cacert
 , makeWrapper
 , darwin ? null
 }:
 
 let
+  lockFilePath = ../Cargo.lock;
+
   # 過濾不必要的建置暫存與巨大目錄，加速 Nix Store 拷貝
   cleanSrc = lib.cleanSourceWith {
     src = ./..;
@@ -26,19 +28,29 @@ let
             baseName == ".cache"
           ))
          && !(type == "regular" && (
+            baseName == "a" ||
             lib.hasSuffix ".sock" baseName ||
             lib.hasSuffix ".pid" baseName ||
             lib.hasSuffix ".state" baseName
           ));
   };
 in
+if !(builtins.pathExists lockFilePath) then
+  throw ''
+    缺少 Cargo.lock，無法進行可重現的 Nix 建置！
+    請在專案根目錄執行以下任一指令產生鎖定檔並納入 git 追蹤：
+      ./deploy.sh --lock
+    或：
+      nix develop --command cargo generate-lockfile && git add Cargo.lock
+  ''
+else
 rustPlatform.buildRustPackage {
   pname = "cyber-note";
   version = "0.0.4";
   src = cleanSrc;
 
   cargoLock = {
-    lockFile = ../Cargo.lock;
+    lockFile = lockFilePath;
   };
 
   nativeBuildInputs = [
@@ -55,24 +67,23 @@ rustPlatform.buildRustPackage {
     ] else [ ]
   );
 
-  # 執行建置後的 NixOS 100% 適配與環境打包
+  # 執行建置後的 NixOS 深度適配與運行時環境包裹
   postInstall = ''
-    # 確保主二進位檔存在
     if [ ! -f "$out/bin/a" ]; then
       echo "❌ 找不到編譯產出之 a 二進位檔"
       exit 1
     fi
 
-    # 🛡️ 核心：在 NixOS 上自動包裹運行時必要工具鏈
-    # 杜絕 NixOS 因純淨環境缺少 gpg, kill, which, xdg-utils, nodejs 導致命令失敗
+    # 🛡️ 自動包裹運行時必要工具鏈與預設 TLS 憑證庫
+    # (Web 引擎為 Rust 原生零依賴，無需打包 Node.js，大幅縮減 Nix 閉包體積)
     wrapProgram "$out/bin/a" \
       --prefix PATH : ${lib.makeBinPath [
         gnupg
         coreutils
         which
         xdg-utils
-        nodejs
-      ]}
+      ]} \
+      --set-default SSL_CERT_FILE "${cacert}/etc/ssl/certs/ca-bundle.crt"
 
     # 建立 cyber-note 友善別名軟連結
     ln -sf "$out/bin/a" "$out/bin/cyber-note"

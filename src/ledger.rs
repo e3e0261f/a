@@ -1,8 +1,7 @@
 // src/ledger.rs
-// Cyber-NOte 金鑰審計與加密檔案歸檔模組 (支援 GPG Packet 封包解析)
+// Cyber-NOte 金鑰審計與加密檔案歸檔模組
 
 use chrono::Local;
-use comfy_table::{presets::NOTHING, Attribute, Cell, Color, Table};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -15,9 +14,9 @@ pub struct KeyLedgerEntry {
     pub file_name: String,
     pub target_path: String,
     pub key_id: String,
-    pub cipher_mode: String,
-    pub iterations: u64,
-    pub layer: u32,
+    pub cipher_mode: String, // "GPG_PUBLIC_KEY" 或 "GPG_SYMMETRIC_S2K"
+    pub iterations: u64,     // S2K 迭代輪數，例如 65011712
+    pub layer: u32,          // 巢狀封裝層級 (1, 2, 3...)
     pub timestamp: String,
     pub file_size_bytes: usize,
     pub sha256: String,
@@ -95,112 +94,69 @@ pub fn record_ledger_entry(
         notes: notes.to_string(),
     };
 
+    // 如果該檔案已存在舊記錄，更新或新增審計記錄
     ledger.records.retain(|r| !(r.file_name == file_name && r.layer == layer));
     ledger.records.push(entry);
     ledger.updated_at = now.to_rfc3339();
 
-    save_ledger(&ledger)
-}
-
-pub fn save_ledger(ledger: &KeyLedger) -> Result<(), String> {
     let path = get_ledger_path();
-    let json = serde_json::to_string_pretty(ledger).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&ledger).map_err(|e| e.to_string())?;
     fs::write(&path, &json).map_err(|e| format!("無法寫入金鑰歸檔簿: {}", e))?;
-    Ok(())
-}
 
-pub fn remove_ledger_entry(file_name: &str) -> Result<(), String> {
-    let mut ledger = load_ledger();
-    let before = ledger.records.len();
-    ledger.records.retain(|r| r.file_name != file_name);
-    if ledger.records.len() != before {
-        ledger.updated_at = Local::now().to_rfc3339();
-        save_ledger(&ledger)?;
-    }
-    Ok(())
-}
+    // 同步備份至筆記資料夾內
+    let note_dir = GameConfig::get_note_dir();
+    let note_ledger_path = note_dir.join("key_ledger.json");
+    let _ = fs::write(note_ledger_path, &json);
 
-pub fn rename_ledger_entry(old_name: &str, new_name: &str) -> Result<(), String> {
-    let mut ledger = load_ledger();
-    let mut modified = false;
-    for record in &mut ledger.records {
-        if record.file_name == old_name {
-            record.file_name = new_name.to_string();
-            record.target_path = record.target_path.replace(old_name, new_name);
-            modified = true;
-        }
-    }
-    if modified {
-        ledger.updated_at = Local::now().to_rfc3339();
-        save_ledger(&ledger)?;
-    }
     Ok(())
-}
-
-pub fn extract_key_id_from_gpg_file(path: &std::path::Path) -> String {
-    if let Ok(output) = std::process::Command::new("gpg")
-        .arg("--list-packets")
-        .arg(path)
-        .output()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let combined = format!("{}\n{}", stdout, stderr);
-        for line in combined.lines() {
-            if line.contains("keyid") || line.contains("key ID") || line.contains("issuer") {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                for part in parts {
-                    if part.len() >= 8 && part.chars().all(|c| c.is_ascii_hexdigit()) {
-                        return part.to_string();
-                    }
-                }
-            }
-        }
-    }
-    "對稱加固 (S2K) 或 GPG 封包".to_string()
 }
 
 pub fn print_ledger_table() {
-    let note_dir = GameConfig::get_note_dir();
-    let mut gpg_files = Vec::new();
-    if let Ok(entries) = fs::read_dir(&note_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".gpg") {
-                        gpg_files.push((name.to_string(), path));
-                    }
-                }
-            }
-        }
-    }
+    let ledger = load_ledger();
+    println!("┌────────────────────────────────────────────────────────────────────────────────────────┐");
+    println!("│ 🛡️  Cyber-NOte 金鑰歸檔審計簿 (Key Ledger Manifest)                                    │");
+    println!("├────────────────────────────────────────────────────────────────────────────────────────┤");
+    println!("│ 系統標識 : {:<74} │", ledger.system);
+    println!("│ 存檔路徑 : {:<74} │", get_ledger_path().to_str().unwrap_or(""));
+    println!("│ 記錄總數 : {:<74} │", ledger.records.len());
+    println!("└────────────────────────────────────────────────────────────────────────────────────────┘");
 
-    if gpg_files.is_empty() {
-        println!("📂 (尚無本地 .gpg 加密檔案供審計)");
+    if ledger.records.is_empty() {
+        println!("  (尚無檔案加密歸檔記錄)");
         return;
     }
 
-    let mut table = Table::new();
-    table.load_preset(NOTHING);
-    table.set_header(vec![
-        Cell::new("加密檔案名稱").add_attribute(Attribute::Bold).fg(Color::Cyan),
-        Cell::new("GPG Packet 封包解析金鑰 ID").add_attribute(Attribute::Bold).fg(Color::Green),
-        Cell::new("檔案大小").add_attribute(Attribute::Bold).fg(Color::Yellow),
-        Cell::new("檔案狀態").add_attribute(Attribute::Bold).fg(Color::White),
-    ]);
+    println!("{:<22} {:<10} {:<24} {:<12} {:<12}", "檔案名稱", "封裝層級", "鎖定金鑰 ID / 模式", "S2K 迭代次數", "時間戳記");
+    println!("{:-<22} {:-<10} {:-<24} {:-<12} {:-<12}", "", "", "", "", "");
+    for rec in ledger.records.iter().rev() {
+        let key_display = if rec.cipher_mode == "GPG_SYMMETRIC_S2K" {
+            "S2K-對稱密碼".to_string()
+        } else if rec.key_id.len() > 20 {
+            format!("{}...", &rec.key_id[..18])
+        } else {
+            rec.key_id.clone()
+        };
 
-    for (name, path) in gpg_files {
-        let key_id = extract_key_id_from_gpg_file(&path);
-        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        table.add_row(vec![
-            Cell::new(name).fg(Color::Cyan),
-            Cell::new(key_id).fg(Color::Green),
-            Cell::new(format!("{} Bytes", size)).fg(Color::Yellow),
-            Cell::new("正常 (可信)").fg(Color::White),
-        ]);
+        let iter_display = if rec.iterations > 0 {
+            format!("{} 輪", rec.iterations)
+        } else {
+            "-".to_string()
+        };
+
+        let time_display = if rec.timestamp.len() >= 19 {
+            &rec.timestamp[..19]
+        } else {
+            &rec.timestamp
+        };
+
+        println!(
+            "{:<22} {:<10} {:<24} {:<12} {:<12}",
+            rec.file_name,
+            format!("Layer {}", rec.layer),
+            key_display,
+            iter_display,
+            time_display
+        );
     }
-
-    println!("🛡️  Cyber-NOte 金鑰歸檔審計簿 (Key Ledger Manifest & GPG Packet Inspection):");
-    println!("{}", table);
+    println!();
 }

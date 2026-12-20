@@ -116,7 +116,7 @@ export const Terminal: React.FC<TerminalProps> = ({
   const quickCommands = [
     { label: 'a -a (今年筆記)', cmd: 'a -a' },
     { label: 'a (系統儀表)', cmd: 'a' },
-    { label: 'a -w (啟動 Web)', cmd: 'a -w' },
+    { label: 'a -w (網頁引擎)', cmd: 'a -w status' },
     { label: 'a -l (雲端清單)', cmd: 'a -l' },
     { label: 'a -s (雲端同步)', cmd: 'a -s' },
     { label: 'a --init (精靈)', cmd: 'a --init' },
@@ -177,44 +177,14 @@ export const Terminal: React.FC<TerminalProps> = ({
           if (line.color === 'gray') colorClass = 'text-gray-500';
           if (line.color === 'white') colorClass = 'text-white';
 
-          let bgClass = '';
-          if (line.bg === 'lightRed') {
-            bgClass = 'bg-[#40131b]/90 text-rose-100 px-2 py-0.5 rounded-sm border-l-2 border-rose-500/80';
-          } else if (line.bg === 'lightBlue') {
-            bgClass = 'bg-[#0f2540]/90 text-sky-100 px-2 py-0.5 rounded-sm border-l-2 border-sky-500/80';
-          }
-
-          const renderTextWithLinks = (text: string) => {
-            const urlRegex = /(https?:\/\/[^\s]+)/g;
-            const parts = text.split(urlRegex);
-            return parts.map((part, i) => {
-              if (part.match(urlRegex)) {
-                return (
-                  <a
-                    key={i}
-                    href={part}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-cyan-300 underline hover:text-cyan-200 transition break-all inline-flex items-center gap-1"
-                    onClick={(e) => e.stopPropagation()}
-                    title="點擊在預設瀏覽器中開啟"
-                  >
-                    {part}
-                  </a>
-                );
-              }
-              return part;
-            });
-          };
-
           return (
             <div
               key={line.id}
-              className={`leading-relaxed break-words whitespace-pre-wrap ${bgClass || colorClass} ${
+              className={`leading-relaxed break-words whitespace-pre-wrap ${colorClass} ${
                 line.isBold ? 'font-semibold' : 'font-normal'
               }`}
             >
-              {renderTextWithLinks(line.text)}
+              {line.text}
             </div>
           );
         })}

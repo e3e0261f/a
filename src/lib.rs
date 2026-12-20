@@ -9,7 +9,6 @@ pub mod storage;
 pub mod gist;
 pub mod encrypt;
 pub mod ledger;
-pub mod totp;
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct AppUnifiedConfig {
@@ -27,10 +26,6 @@ pub struct AppUnifiedConfig {
     pub web_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_updated: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cached_commit_hash: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cached_remote_files: Option<Vec<String>>,
 }
 
 pub struct GameConfig;
@@ -38,10 +33,17 @@ pub struct GameConfig;
 impl GameConfig {
     pub const GIST_BASE_API: &'static str = "https://api.github.com/gists";
 
-    // 獲取應用程式全局設定目錄 (統一收斂至 ~/.local/share/cyber-note)
+    // 獲取應用程式全局設定目錄 (遵循 XDG 規範：優先 XDG_DATA_HOME，否則 ~/.local/share/cyber-note)
     pub fn get_app_config_dir() -> PathBuf {
-        let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let config_dir = PathBuf::from(&home).join(".local").join("share").join("cyber-note");
+        let base_dir = env::var("XDG_DATA_HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                PathBuf::from(home).join(".local").join("share")
+            });
+        let config_dir = base_dir.join("cyber-note");
         if !config_dir.exists() {
             let _ = fs::create_dir_all(&config_dir);
         }
@@ -253,7 +255,17 @@ impl GameConfig {
             }
         }
 
-        // 1. 檢查 ~/.local/share/cyber-note/key_id
+        // 1. 優先從統一設定檔讀取 (~/.local/share/cyber-note/config.json)
+        let unified = Self::read_unified_config();
+        if let Some(ref k) = unified.key_id {
+            let trimmed = k.trim().to_string();
+            if !trimmed.is_empty() {
+                crate::encrypt::validate_gpg_key_not_ssh(&trimmed)?;
+                return Ok(trimmed);
+            }
+        }
+
+        // 2. 檢查 ~/.local/share/cyber-note/key_id
         let share_key = Self::get_app_config_dir().join("key_id");
         if let Ok(content) = fs::read_to_string(&share_key) {
             let trimmed = content.trim().to_string();
@@ -263,21 +275,11 @@ impl GameConfig {
             }
         }
 
-        // 2. 檢查 note_dir/key_id
+        // 3. 檢查 note_dir/key_id
         let note_dir = Self::get_note_dir();
         let key_file = note_dir.join("key_id");
         if let Ok(content) = fs::read_to_string(&key_file) {
             let trimmed = content.trim().to_string();
-            if !trimmed.is_empty() {
-                crate::encrypt::validate_gpg_key_not_ssh(&trimmed)?;
-                return Ok(trimmed);
-            }
-        }
-
-        // 3. 從統一設定檔讀取 (~/.local/share/cyber-note/config.json)
-        let unified = Self::read_unified_config();
-        if let Some(ref k) = unified.key_id {
-            let trimmed = k.trim().to_string();
             if !trimmed.is_empty() {
                 crate::encrypt::validate_gpg_key_not_ssh(&trimmed)?;
                 return Ok(trimmed);
@@ -295,7 +297,7 @@ impl GameConfig {
             }
         }
 
-        Err("未配置 GPG 金鑰，請執行 'a -i' 進行配置。".to_string())
+        Err("未配置 GPG 金鑰，請執行 'a --init' 進行配置。".to_string())
     }
 
     // 🌐 動態提領 Gist ID 並組裝標準 API 網址
@@ -313,7 +315,16 @@ impl GameConfig {
             }
         }
 
-        // 1. 檢查 ~/.local/share/cyber-note/gist_id
+        // 1. 優先從統一設定檔讀取 (~/.local/share/cyber-note/config.json)
+        let unified = Self::read_unified_config();
+        if let Some(ref g) = unified.gist_id {
+            let trimmed = g.trim().to_string();
+            if !trimmed.is_empty() {
+                return Ok(Self::extract_clean_id(&trimmed));
+            }
+        }
+
+        // 2. 檢查 ~/.local/share/cyber-note/gist_id
         let share_id = Self::get_app_config_dir().join("gist_id");
         if let Ok(content) = fs::read_to_string(&share_id) {
             let trimmed = content.trim().to_string();
@@ -322,20 +333,11 @@ impl GameConfig {
             }
         }
 
-        // 2. 檢查 note_dir/gist_id
+        // 3. 檢查 note_dir/gist_id
         let note_dir = Self::get_note_dir();
         let id_file = note_dir.join("gist_id");
         if let Ok(content) = fs::read_to_string(&id_file) {
             let trimmed = content.trim().to_string();
-            if !trimmed.is_empty() {
-                return Ok(Self::extract_clean_id(&trimmed));
-            }
-        }
-
-        // 3. 從統一設定檔讀取 (~/.local/share/cyber-note/config.json)
-        let unified = Self::read_unified_config();
-        if let Some(ref g) = unified.gist_id {
-            let trimmed = g.trim().to_string();
             if !trimmed.is_empty() {
                 return Ok(Self::extract_clean_id(&trimmed));
             }
@@ -359,7 +361,7 @@ impl GameConfig {
             }
         }
 
-        Err("未配置雲端 Gist ID，請執行 'a -i' 進行配置。".to_string())
+        Err("未配置雲端 Gist ID，請執行 'a --init' 進行配置。".to_string())
     }
 
     // 🧹 萃取乾淨 ID
