@@ -2,7 +2,10 @@
 , stdenv
 , rustPlatform
 , pkg-config
+, cmake
 , openssl
+, aws-lc ? null
+, symlinkJoin
 , gnupg
 , coreutils
 , which
@@ -55,17 +58,32 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     pkg-config
+    cmake
     makeWrapper
   ];
 
-  buildInputs = [
-    openssl
-  ] ++ lib.optionals stdenv.isDarwin (
-    if darwin != null && darwin ? apple_sdk then [
-      darwin.apple_sdk.frameworks.Security
-      darwin.apple_sdk.frameworks.SystemConfiguration
-    ] else [ ]
-  );
+  # reqwest 0.13 預設使用 rustls + aws-lc-rs (aws-lc-sys)
+  # 僅在存在系統 aws-lc 時注入，避免 pkg-config 誤將 OpenSSL 3 當成 AWS-LC
+  buildInputs =
+    (if aws-lc != null then [ aws-lc ] else [ openssl ])
+    ++ lib.optionals stdenv.isDarwin (
+      if darwin != null && darwin ? apple_sdk then [
+        darwin.apple_sdk.frameworks.Security
+        darwin.apple_sdk.frameworks.SystemConfiguration
+      ] else [ ]
+    );
+
+  # 適配 Nixpkgs 預設的 AWS_LC_SYS_USE_SYSTEM=1：
+  # 有系統 aws-lc 時合併 dev/lib 輸出並指向 AWS_LC_SYS_SYSTEM_DIR；否則允許從源碼編譯
+  env =
+    if aws-lc != null then {
+      AWS_LC_SYS_SYSTEM_DIR = symlinkJoin {
+        name = "aws-lc-prefix";
+        paths = [ (lib.getDev aws-lc) (lib.getLib aws-lc) ];
+      };
+    } else {
+      AWS_LC_SYS_USE_SYSTEM = "0";
+    };
 
   # 執行建置後的 NixOS 深度適配與運行時環境包裹
   postInstall = ''
