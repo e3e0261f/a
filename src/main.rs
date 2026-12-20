@@ -204,8 +204,6 @@ fn run_init_wizard() {
             continue;
         }
 
-        let key_file = note_dir.join("key_id");
-        let _ = fs::write(&key_file, &clean_key);
         unified.key_id = Some(clean_key.clone());
         selected_key_id = clean_key;
         println!("    {}  {}", ok_text("已鎖定"), selected_key_id);
@@ -223,8 +221,6 @@ fn run_init_wizard() {
     let raw_gist = prompt_input("3/4 Gist ID 或 URL", gist_prompt_default);
     let clean_gist_id = GameConfig::extract_clean_id(&raw_gist);
     if !clean_gist_id.is_empty() {
-        let gist_file = note_dir.join("gist_id");
-        let _ = fs::write(&gist_file, &clean_gist_id);
         unified.gist_id = Some(clean_gist_id.clone());
         println!("    {}  {}", ok_text("已保存"), clean_gist_id);
     } else {
@@ -259,7 +255,6 @@ fn run_init_wizard() {
                                 fs::Permissions::from_mode(0o600),
                             );
                         }
-                        let _ = fs::write(&legacy_token_file, encrypted_token.as_bytes());
                         let _ = record_ledger_entry(
                             "token.gpg",
                             secret_token_file.to_str().unwrap_or("token.gpg"),
@@ -320,13 +315,34 @@ fn run_init_wizard() {
 }
 
 fn get_github_token(verbose: bool) -> Result<String, String> {
-    // 優先讀取安全隔離目錄: ~/.config/cyber-note/secrets/token.gpg
+    // 1. 優先支援 NixOS sops-nix / agenix / systemd LoadCredential (A_TOKEN_FILE)
+    if let Ok(token_file_env) = env::var("A_TOKEN_FILE") {
+        let p = GameConfig::expand_tilde(token_file_env.trim());
+        if p.exists() {
+            if verbose {
+                println!("  [憑證] 讀取外部聲明式憑證 (A_TOKEN_FILE): {}", p.display());
+            }
+            let raw = fs::read_to_string(&p)
+                .map_err(|e| format!("無法讀取 A_TOKEN_FILE ({}): {}", p.display(), e))?;
+            let token = raw.trim().to_string();
+            if token.is_empty() {
+                return Err("A_TOKEN_FILE 內容為空".to_string());
+            }
+            return Ok(token);
+        }
+    }
+
+    // 2. 讀取安全隔離目錄: $XDG_DATA_HOME/cyber-note/secrets/token.gpg
     let secrets_dir = GameConfig::get_secrets_dir();
     let secret_token = secrets_dir.join("token.gpg");
     let note_dir = GameConfig::get_note_dir();
     let note_token = note_dir.join("token.gpg");
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let legacy_config_token = PathBuf::from(&home).join(".config").join("a").join("secrets").join("token.gpg");
+    let legacy_config_token = PathBuf::from(&home)
+        .join(".config")
+        .join("a")
+        .join("secrets")
+        .join("token.gpg");
 
     let token_path = if secret_token.exists() {
         secret_token
@@ -339,25 +355,26 @@ fn get_github_token(verbose: bool) -> Result<String, String> {
     };
 
     if verbose {
-        println!("  🔑 [憑證] 正在讀取並解密本地隔離 Token: {:?}", token_path);
+        println!("  [憑證] 正在讀取並解密本地隔離 Token: {}", token_path.display());
     }
 
     let encrypted_token = fs::read_to_string(&token_path).map_err(|e| {
         format!(
-            "無法讀取加密 Token 檔 ({:?}): 請先執行 'a --init' 配置 (錯誤: {})",
-            token_path, e
+            "無法讀取加密 Token 檔 ({}): 請先執行 'a --init' 或設定 A_TOKEN_FILE (錯誤: {})",
+            token_path.display(),
+            e
         )
     })?;
 
     let decrypted_token = decrypt_with_gpg(&encrypted_token)
-        .map_err(|e| format!("解密 Token 失敗（請確認已解鎖 GPG 私鑰）: {}", e))?;
+        .map_err(|e| format!("解密 Token 失敗（請確認已解鎖 GPG 私鑰且 GPG_TTY 正確）: {}", e))?;
 
     let token = decrypted_token.trim().to_string();
     if token.is_empty() {
         Err("解密後的 Token 內容為空".to_string())
     } else {
         if verbose {
-            println!("  ✅ [憑證] Token 解密驗證通過 (長度: {} 位元)", token.len());
+            println!("  [憑證] Token 解密驗證通過 (長度: {} 字元)", token.len());
         }
         Ok(token)
     }
@@ -383,38 +400,6 @@ fn print_content_colored(raw_content: &str) {
             paint_line(line, TerminalColor::Cyan);
         }
     }
-}
-
-// 📚 Web 管理引擎核心依賴科普與安裝指引
-fn print_web_dependencies_guide(missing_tsx: bool, missing_express: bool) {
-    println!("\n╔══════════════════════════════════════════════════════════════════════╗");
-    println!("║         📚 Web 安全管理引擎 · 核心依賴科普與安裝指引                 ║");
-    println!("╚══════════════════════════════════════════════════════════════════════╝");
-    println!("❌ 無法啟動 Web 管理介面：檢測到系統尚未安裝或缺少關鍵運行時依賴！\n");
-    if missing_tsx {
-        println!("  ⚠️  缺少關鍵模組: tsx (TypeScript Execute 引擎)");
-    }
-    if missing_express {
-        println!("  ⚠️  缺少伺服器框架: express (HTTP REST API 模組)");
-    }
-    println!("\n----------------------------------------------------------------------");
-    println!("【依賴科學普及 (Why We Need Them)】");
-    println!("🔹 什麼是 tsx？");
-    println!("   tsx (TypeScript Execute) 是一個以 esbuild 引擎為核心的高效能執行環境。");
-    println!("   它解決了 Node.js 原生無法直接解析 TypeScript 的限制，能零編譯直接執行");
-    println!("   .ts 腳本 (server.ts)，具備極低記憶體開銷與毫秒級啟動特性。");
-    println!("\n🔹 什麼是 express？");
-    println!("   Express 是 Node.js 領域中最標準、穩定且安全的輕量級 HTTP Web 伺服器框架。");
-    println!("   Cyber-NOte 依賴 Express 在本地提供安全 REST API 代理，處理非對稱 GPG 金鑰調用、");
-    println!("   金鑰歸檔簿審計與 Gist 雲端通信。");
-    println!("----------------------------------------------------------------------");
-    println!("\n🛠️ 【終端快速安裝指引 (Terminal Install Commands)】");
-    println!("   方案 A (推薦 - 全局安裝):");
-    println!("      npm install -g tsx express");
-    println!("\n   方案 B (在專案目錄安裝):");
-    println!("      npm install");
-    println!("\n💡 【提示】若暫不具備 Node.js / Web 運行環境，Cyber-NOte 依然能 100% 獨立運行於");
-    println!("   Rust 原生 CLI 模式 (a -p 加密, a -x 解密, a -u 同步, a -k 歸檔簿)！\n");
 }
 
 // 🚀 完全刪除/抹除倉庫修改歷史記錄：創建全新 Gist 倉庫並遷移
@@ -480,11 +465,11 @@ fn handle_migrate_repo_command(args: &[String], verbose: bool) {
                 println!("  🏛️  舊倉庫 ID : {}", old_gist_id);
             }
 
-            // 更新本地 gist_id
-            let gist_file = note_dir.join("gist_id");
-            let _ = fs::write(&gist_file, &new_gist_id);
-            let app_gist = GameConfig::get_app_config_dir().join("gist_id");
-            let _ = fs::write(&app_gist, &new_gist_id);
+            // 統一寫入 XDG config.json（保留既有使用者偏好與其他設定）
+            let mut unified = GameConfig::read_unified_config();
+            unified.gist_id = Some(new_gist_id.clone());
+            unified.last_updated = Some(Local::now().to_rfc3339());
+            let _ = GameConfig::write_unified_config(&unified);
             println!("  🎯 本地同步管道已自動重新錨定至新倉庫！");
 
             if delete_old && !old_gist_id.is_empty() && old_gist_id != new_gist_id {
@@ -649,19 +634,21 @@ fn has_gui_session() -> bool {
     has_display || has_wayland
 }
 
-// 🌐 網頁端管理引擎控制邏輯 (Cyber-NOte Web Engine - Rust 原生零依賴獨立伺服器)
+// 網頁端管理引擎控制邏輯 (Rust 原生零依賴伺服器，遵循 XDG runtime/state 規範)
 fn handle_web_command(sub_action: Option<&str>, port_opt: Option<&str>, no_open: bool) {
+    let cfg = GameConfig::read_unified_config();
     let env_port = env::var("PORT").ok();
-    let port_str = port_opt
-        .or(env_port.as_deref())
-        .unwrap_or("3000");
-    let port: u16 = port_str.parse().unwrap_or(3000);
-    let config_dir = GameConfig::get_app_config_dir();
-    if !config_dir.exists() {
-        let _ = fs::create_dir_all(&config_dir);
-    }
-    let pid_file = config_dir.join("web.pid");
-    let state_file = config_dir.join("web.state");
+    let port: u16 = port_opt
+        .and_then(|s| s.parse::<u16>().ok())
+        .or_else(|| env_port.as_deref().and_then(|s| s.parse::<u16>().ok()))
+        .or(cfg.preferences.default_web_port)
+        .or(cfg.web_port)
+        .unwrap_or(3000);
+    let runtime_dir = GameConfig::get_runtime_dir();
+    let state_dir = GameConfig::get_state_dir();
+    let pid_file = runtime_dir.join("web.pid");
+    let state_file = state_dir.join("web.state");
+    let auto_open = !no_open && cfg.preferences.default_auto_open_browser.unwrap_or(true);
 
     match sub_action {
         Some("stop") => {
@@ -669,65 +656,43 @@ fn handle_web_command(sub_action: Option<&str>, port_opt: Option<&str>, no_open:
             let mut stopped = false;
             if pid_file.exists() {
                 if let Ok(pid_str) = fs::read_to_string(&pid_file) {
-                    let pid = pid_str.trim();
-                    if !pid.is_empty() {
-                        println!("🛑 正在停止 Web 網頁端管理引擎 (PID: {})...", pid);
-                        let _ = std::process::Command::new("kill").arg(pid).status();
-                        stopped = true;
+                    if let Ok(pid_num) = pid_str.trim().parse::<i32>() {
+                        if pid_num > 0 {
+                            println!("正在停止 Web 管理引擎 (PID: {})...", pid_num);
+                            #[cfg(unix)]
+                            unsafe {
+                                libc::kill(pid_num as libc::pid_t, libc::SIGTERM);
+                            }
+                            stopped = true;
+                        }
                     }
                 }
                 let _ = fs::remove_file(&pid_file);
             }
             if stopped {
-                println!("✨ Web 網頁端管理引擎已進入待機 (STANDBY)。");
+                println!("Web 管理引擎已進入待機 (STANDBY)。");
             } else {
-                println!("ℹ️  Web 網頁端管理引擎已切換為待機模式 (STANDBY)。");
+                println!("Web 管理引擎已切換為待機模式 (STANDBY)。");
             }
-            println!("💡 Rust 原生核心持續維持後台安全審計與命令處理。可隨時執行 'a --web' 啟動。");
         }
         Some("status") => {
             let is_active = std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok();
-
-            println!("┌────────────────────────────────────────────────────────────┐");
-            println!("│ 🌐 Cyber-NOte Web 網頁端管理引擎 · 狀態監控                │");
-            println!("├────────────────────────────────────────────────────────────┤");
             println!(
-                "│ 引擎狀態 : {:<47} │",
-                if is_active {
-                    "🟢 運行中 (ACTIVE)"
-                } else {
-                    "⚪ 待機中 (STANDBY - 預設關閉)"
-                }
+                "狀態: {}  埠號: {}  位址: http://127.0.0.1:{}",
+                if is_active { "運行中 (ACTIVE)" } else { "待機中 (STANDBY)" },
+                port,
+                port
             );
-            println!("│ 服務埠號 : {:<47} │", port);
-            println!("│ 存取位址 : {:<47} │", format!("http://localhost:{}", port));
-            println!(
-                "│ 統一設定 : {:<47} │",
-                GameConfig::get_unified_config_path()
-                    .to_str()
-                    .unwrap_or("~/.local/share/cyber-note/config.json")
-            );
-            println!(
-                "│ 架構核心 : {:<47} │",
-                "Rust 原生獨立 Web 引擎 (免安裝外掛/套件)"
-            );
-            println!("└────────────────────────────────────────────────────────────┘");
-            if !is_active {
-                println!("👉 若要啟動網頁端管理介面，請執行: a --web");
-            } else {
-                println!("👉 若要關閉網頁端管理介面，請執行: a --web stop");
-            }
+            println!("設定: {}", GameConfig::get_unified_config_path().display());
         }
         _ => {
             let is_already_running = std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok();
             if is_already_running {
                 let _ = fs::write(&state_file, "active");
-                println!("\n🟢 Cyber-NOte Web 管理引擎已在埠號 {} 正常運行中！", port);
-                println!("🌐 存取位址: http://localhost:{}", port);
-                println!("📄 統一設定: {:?}", GameConfig::get_unified_config_path());
-                if !no_open && has_gui_session() {
+                println!("Cyber-NOte Web 管理引擎已在 http://127.0.0.1:{} 運行中。", port);
+                if auto_open && has_gui_session() {
                     let _ = std::process::Command::new("xdg-open")
-                        .arg(format!("http://localhost:{}", port))
+                        .arg(format!("http://127.0.0.1:{}", port))
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .spawn();
@@ -735,43 +700,39 @@ fn handle_web_command(sub_action: Option<&str>, port_opt: Option<&str>, no_open:
                 return;
             }
 
-            println!("\n╔══════════════════════════════════════════════════════════════╗");
-            println!("║          🛡️  Cyber-NOte 系統 · Web 網頁端管理引擎            ║");
-            println!("╚══════════════════════════════════════════════════════════════╝");
-            println!("🚀 Web 網頁端管理後台已喚醒！");
-            println!("🌐 存取位址: http://localhost:{}", port);
-            println!("📊 架構核心: Rust 原生獨立 Web 引擎 (免安裝外掛/套件，純原生極致運行)");
-            println!("📄 統一設定: {:?}", GameConfig::get_unified_config_path());
-            println!("💡 提示: 執行 'a --web stop' 可將網頁端切換回待機狀態，按 Ctrl+C 可停止服務。\n");
-
-            start_rust_native_web_server(port, &pid_file, &state_file, no_open);
+            println!("Cyber-NOte Web 管理引擎啟動中  http://127.0.0.1:{}", port);
+            println!("設定檔: {}", GameConfig::get_unified_config_path().display());
+            start_rust_native_web_server(port, &pid_file, &state_file, auto_open);
         }
     }
 }
 
-// ⚡ 啟動 Rust 原生獨立 Web 伺服器 (Zero-Dependency)
-fn start_rust_native_web_server(port: u16, pid_file: &Path, state_file: &Path, no_open: bool) {
+// 啟動 Rust 原生獨立 Web 伺服器（預設僅綁定 127.0.0.1，可由 CYBER_NOTE_BIND 或偏好設定覆蓋）
+fn start_rust_native_web_server(port: u16, pid_file: &Path, state_file: &Path, auto_open: bool) {
     let pid = std::process::id();
     let _ = fs::write(pid_file, pid.to_string());
     let _ = fs::write(state_file, "active");
 
-    let bind_host = env::var("CYBER_NOTE_BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let cfg = GameConfig::read_unified_config();
+    let bind_host = env::var("CYBER_NOTE_BIND")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or(cfg.preferences.default_web_host)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     let listener = match TcpListener::bind(format!("{}:{}", bind_host, port)) {
         Ok(l) => l,
         Err(e) => {
-            println!("❌ 伺服器綁定埠號 {}:{} 失敗: {}", bind_host, port, e);
+            println!("伺服器綁定 {}:{} 失敗: {}", bind_host, port, e);
             let _ = fs::remove_file(pid_file);
             return;
         }
     };
 
-    println!("✨ Rust 原生 Web 伺服器已成功就緒 (PID: {})！", pid);
-    println!("🌐 本地網頁管理端: http://localhost:{}", port);
-    println!("⚡ 隨時監控並同步統一設定: {:?}\n", GameConfig::get_unified_config_path());
+    println!("Web 伺服器已就緒 (PID: {}) -> http://{}:{}", pid, bind_host, port);
 
-    if !no_open && has_gui_session() {
+    if auto_open && has_gui_session() {
         let _ = std::process::Command::new("xdg-open")
-            .arg(format!("http://localhost:{}", port))
+            .arg(format!("http://127.0.0.1:{}", port))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
@@ -841,14 +802,19 @@ fn handle_http_connection(mut stream: TcpStream) {
     }
 
     if path == "/api/rust/status" {
-        let cfg = GameConfig::read_unified_config();
+        let _cfg = GameConfig::read_unified_config();
         let note_dir = GameConfig::get_note_dir();
-        let config_dir = GameConfig::get_app_config_dir();
+        let config_dir = GameConfig::get_config_dir();
+        let state_dir = GameConfig::get_state_dir();
         let key_id = GameConfig::get_gpg_user_id().unwrap_or_else(|_| "未配置".to_string());
         let gist_id = GameConfig::get_gist_id().unwrap_or_else(|_| "未配置".to_string());
         let token_path = GameConfig::get_secrets_dir().join("token.gpg");
-        let has_token = token_path.exists();
-        let state_file = config_dir.join("web.state");
+        let has_token = token_path.exists()
+            || env::var("A_TOKEN_FILE")
+                .ok()
+                .map(|p| PathBuf::from(p.trim()).exists())
+                .unwrap_or(false);
+        let state_file = state_dir.join("web.state");
         let web_state = fs::read_to_string(&state_file).unwrap_or_else(|_| "active".to_string());
 
         let res_obj = serde_json::json!({
@@ -884,8 +850,14 @@ fn handle_http_connection(mut stream: TcpStream) {
                     }
                 }
                 if let Some(k) = val.get("keyId").and_then(|v| v.as_str()) {
-                    if !k.trim().is_empty() {
-                        unified.key_id = Some(k.trim().to_string());
+                    let clean = normalize_gpg_key_id(k);
+                    if !clean.is_empty() {
+                        if let Err(err_msg) = validate_gpg_key_not_ssh(&clean) {
+                            let err = serde_json::json!({ "success": false, "message": err_msg });
+                            send_json_response(&mut stream, 400, &err.to_string());
+                            return;
+                        }
+                        unified.key_id = Some(clean);
                     }
                 }
                 if let Some(g) = val.get("gistId").and_then(|v| v.as_str()) {
@@ -895,21 +867,52 @@ fn handle_http_connection(mut stream: TcpStream) {
                 }
                 if let Some(t) = val.get("token").and_then(|v| v.as_str()) {
                     if !t.trim().is_empty() {
-                        let sec_file = GameConfig::get_secrets_dir().join("token.gpg");
-                        let _ = fs::write(&sec_file, t.trim().as_bytes());
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(&sec_file, fs::Permissions::from_mode(0o600));
+                        let active_key = unified
+                            .key_id
+                            .clone()
+                            .or_else(|| GameConfig::get_gpg_user_id().ok())
+                            .unwrap_or_default();
+                        if active_key.is_empty() {
+                            send_json_response(
+                                &mut stream,
+                                400,
+                                r#"{"success":false,"message":"尚未配置 GPG 金鑰，拒絕以明文寫入 token.gpg"}"#,
+                            );
+                            return;
+                        }
+                        match encrypt_with_gpg(t.trim().as_bytes(), &active_key) {
+                            Ok(encrypted) => {
+                                let sec_file = GameConfig::get_secrets_dir().join("token.gpg");
+                                if let Err(e) = fs::write(&sec_file, encrypted.as_bytes()) {
+                                    let err = serde_json::json!({ "success": false, "message": format!("寫入 token.gpg 失敗: {}", e) });
+                                    send_json_response(&mut stream, 500, &err.to_string());
+                                    return;
+                                }
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    let _ = fs::set_permissions(&sec_file, fs::Permissions::from_mode(0o600));
+                                }
+                                unified.token_path = Some(sec_file.to_string_lossy().into_owned());
+                            }
+                            Err(e) => {
+                                let err = serde_json::json!({ "success": false, "message": format!("GPG 加密 Token 失敗: {}", e.trim()) });
+                                send_json_response(&mut stream, 400, &err.to_string());
+                                return;
+                            }
                         }
                     }
                 }
                 unified.last_updated = Some(Local::now().to_rfc3339());
-                let _ = GameConfig::write_unified_config(&unified);
+                if let Err(e) = GameConfig::write_unified_config(&unified) {
+                    let err = serde_json::json!({ "success": false, "message": e.to_string() });
+                    send_json_response(&mut stream, 500, &err.to_string());
+                    return;
+                }
 
                 let res = serde_json::json!({
                     "success": true,
-                    "message": "配置已成功合併寫入 ~/.local/share/cyber-note/config.json 統一設定檔！"
+                    "message": format!("配置已合併保存至 {}", GameConfig::get_unified_config_path().display())
                 });
                 send_json_response(&mut stream, 200, &res.to_string());
                 return;
@@ -935,7 +938,7 @@ fn handle_http_connection(mut stream: TcpStream) {
         if let Ok(body_str) = String::from_utf8(body) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_str) {
                 let state = val.get("state").and_then(|s| s.as_str()).unwrap_or("active");
-                let state_file = GameConfig::get_app_config_dir().join("web.state");
+                let state_file = GameConfig::get_state_dir().join("web.state");
                 let _ = fs::write(&state_file, state);
                 let res = serde_json::json!({
                     "state": state,
@@ -2309,27 +2312,25 @@ fn main() {
         }
 
         let current_key =
-            GameConfig::get_gpg_user_id().unwrap_or_else(|_| "未配置 (嚴格鎖定 GPG)".to_string());
+            GameConfig::get_gpg_user_id().unwrap_or_else(|_| "未配置".to_string());
         let current_gist = GameConfig::get_gist_id().unwrap_or_else(|_| "未配置".to_string());
+        let config_path = GameConfig::get_unified_config_path();
         let secrets_dir = GameConfig::get_secrets_dir();
+        let token_src = env::var("A_TOKEN_FILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| secrets_dir.join("token.gpg").display().to_string());
         let ledger = a::ledger::load_ledger();
 
-        println!("┌────────────────────────────────────────────────────────────┐");
-        println!("│ 🛡️  Cyber-NOte 機密記事與金鑰加密系統 · 系統狀態            │");
-        println!("├────────────────────────────────────────────────────────────┤");
-        println!("│ 📂 存儲目錄 : {:<44} │", note_dir.to_str().unwrap_or(""));
-        println!("│ 🔒 隱私隔離 : {:<44} │", secrets_dir.join("token.gpg").to_str().unwrap_or(""));
-        println!("│ 🔑 GPG 金鑰 : {:<44} │", current_key);
-        println!("│ 🌐 Gist ID  : {:<44} │", current_gist);
-        println!(
-            "│ 📜 金鑰歸檔 : {:<44} │",
-            format!("已收錄 {} 筆加密檔案審計記錄", ledger.records.len())
-        );
-        println!(
-            "│ ⚡ 架構核心 : {:<44} │",
-            "Rust 原生核心 (鎖定 GPG) + JS 網頁管理引擎"
-        );
-        println!("└────────────────────────────────────────────────────────────┘");
+        println!();
+        println!("Cyber-NOte  系統狀態");
+        println!("  筆記目錄  {}", note_dir.display());
+        println!("  設定檔    {}", config_path.display());
+        println!("  憑證來源  {}", token_src);
+        println!("  GPG 金鑰  {}", current_key);
+        println!("  Gist ID   {}", current_gist);
+        println!("  金鑰歸檔  {} 筆記錄", ledger.records.len());
+        println!();
         println!("用法: a [機密筆記內容/支援多行]   #追加寫入並整檔 GPG 鎖定公鑰加密");
         println!("      cat 檔案 | a                 #【管道串流】直接吸納字串流加密追加");
         println!("      a -p [檔案路徑]              #【檔案加密】加密普通檔案或 .gpg 巢狀多層加密");

@@ -8,7 +8,98 @@ use std::thread;
 
 pub const DEFAULT_S2K_COUNT: u64 = 65011712; // RFC 4880 最大標準迭代輪數 (防 GPU/字典窮舉)
 
-// 🛡️ 安全合規檢查：嚴格拒絕 SSH 金鑰
+/// 自動補齊 GPG_TTY（避免 NixOS 終端下 pinentry-curses 無法綁定終端而卡死）
+fn apply_gpg_tty(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        let missing = std::env::var("GPG_TTY")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true);
+        if missing {
+            use std::io::IsTerminal;
+            use std::os::unix::io::AsRawFd;
+            if std::io::stdin().is_terminal() {
+                let fd = std::io::stdin().as_raw_fd();
+                let ptr = unsafe { libc::ttyname(fd) };
+                if !ptr.is_null() {
+                    if let Ok(name) = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str() {
+                        if !name.is_empty() {
+                            cmd.env("GPG_TTY", name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// 透過匿名管道傳遞密碼給 GPG `--passphrase-fd`，避免密碼暴露於 /proc/<pid>/cmdline
+#[cfg(unix)]
+struct PassphrasePipe {
+    read_fd: libc::c_int,
+}
+
+#[cfg(unix)]
+impl PassphrasePipe {
+    fn new(passphrase: &str) -> Result<Self, String> {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err("無法建立 GPG 密碼安全管道".to_string());
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+
+        // 確保子行程繼承 read_fd
+        unsafe {
+            libc::fcntl(read_fd, libc::F_SETFD, 0);
+        }
+
+        let mut payload = Vec::with_capacity(passphrase.len() + 1);
+        payload.extend_from_slice(passphrase.as_bytes());
+        payload.push(b'\n');
+
+        let mut written: usize = 0;
+        while written < payload.len() {
+            let n = unsafe {
+                libc::write(
+                    write_fd,
+                    payload[written..].as_ptr() as *const libc::c_void,
+                    payload.len() - written,
+                )
+            };
+            if n <= 0 {
+                unsafe {
+                    libc::close(write_fd);
+                    libc::close(read_fd);
+                }
+                return Err("寫入 GPG 密碼安全管道失敗".to_string());
+            }
+            written += n as usize;
+        }
+
+        unsafe {
+            libc::close(write_fd);
+        }
+        Ok(Self { read_fd })
+    }
+
+    fn fd(&self) -> libc::c_int {
+        self.read_fd
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PassphrasePipe {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.read_fd);
+        }
+    }
+}
+
+// 安全合規檢查：嚴格拒絕 SSH 金鑰
 pub fn validate_gpg_key_not_ssh(key_str: &str) -> Result<(), String> {
     let lower = key_str.trim().to_lowercase();
     if lower.starts_with("ssh-")
@@ -58,7 +149,9 @@ pub fn normalize_gpg_key_id(raw: &str) -> String {
 pub fn verify_gpg_public_key(gpg_user_id: &str) -> Result<(), String> {
     let clean_id = normalize_gpg_key_id(gpg_user_id);
     validate_gpg_key_not_ssh(&clean_id)?;
-    let output = Command::new("gpg")
+    let mut cmd = Command::new("gpg");
+    apply_gpg_tty(&mut cmd);
+    let output = cmd
         .arg("--batch")
         .arg("--list-keys")
         .arg("--with-colons")
@@ -72,17 +165,23 @@ pub fn verify_gpg_public_key(gpg_user_id: &str) -> Result<(), String> {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr.lines().next().unwrap_or("找不到對應的 GPG 公鑰").trim();
+        let msg = stderr
+            .lines()
+            .next()
+            .unwrap_or("找不到對應的 GPG 公鑰")
+            .trim();
         Err(format!("找不到公鑰 [{}]: {}", clean_id, msg))
     }
 }
 
-// 🔐 調用本地 GPG 鎖定公鑰進行加密（並發線程寫入，防 64KB 管道死鎖）
+// 調用本地 GPG 鎖定公鑰進行加密（並發線程寫入，防 64KB 管道死鎖）
 pub fn encrypt_with_gpg(data: &[u8], gpg_user_id: &str) -> Result<String, String> {
     let clean_id = normalize_gpg_key_id(gpg_user_id);
     validate_gpg_key_not_ssh(&clean_id)?;
 
-    let mut child = Command::new("gpg")
+    let mut cmd = Command::new("gpg");
+    apply_gpg_tty(&mut cmd);
+    let mut child = cmd
         .arg("--batch")
         .arg("--yes")
         .arg("--trust-model")
@@ -112,8 +211,7 @@ pub fn encrypt_with_gpg(data: &[u8], gpg_user_id: &str) -> Result<String, String
     }
 }
 
-// 🛡️ 高迭代次數對稱加密（無金鑰 / 密碼模式，防字典與算力窮舉）
-// 使用 AES-256、SHA-512、S2K 模式 3 及 65011712 輪強化運算
+// 高迭代次數對稱加密（無金鑰 / 密碼模式，使用 --passphrase-fd 安全傳遞密碼）
 pub fn encrypt_symmetric_s2k(
     data: &[u8],
     passphrase: &str,
@@ -123,10 +221,15 @@ pub fn encrypt_symmetric_s2k(
         return Err("對稱加密密碼不得為空。".to_string());
     }
 
-    let iterations = if s2k_count == 0 { DEFAULT_S2K_COUNT } else { s2k_count };
+    let iterations = if s2k_count == 0 {
+        DEFAULT_S2K_COUNT
+    } else {
+        s2k_count
+    };
 
-    let mut child = Command::new("gpg")
-        .arg("--batch")
+    let mut cmd = Command::new("gpg");
+    apply_gpg_tty(&mut cmd);
+    cmd.arg("--batch")
         .arg("--yes")
         .arg("--symmetric")
         .arg("--cipher-algo")
@@ -137,14 +240,30 @@ pub fn encrypt_symmetric_s2k(
         .arg("SHA512")
         .arg("--s2k-count")
         .arg(iterations.to_string())
-        .arg("--passphrase")
-        .arg(passphrase)
-        .arg("--armor")
+        .arg("--armor");
+
+    #[cfg(unix)]
+    let pass_pipe = {
+        let p = PassphrasePipe::new(passphrase)?;
+        cmd.arg("--pinentry-mode")
+            .arg("loopback")
+            .arg("--passphrase-fd")
+            .arg(p.fd().to_string());
+        p
+    };
+
+    #[cfg(not(unix))]
+    cmd.arg("--passphrase").arg(passphrase);
+
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("無法調用 GPG 對稱加密: {}", e))?;
+
+    #[cfg(unix)]
+    drop(pass_pipe);
 
     if let Some(mut stdin) = child.stdin.take() {
         let payload = data.to_vec();
@@ -161,21 +280,42 @@ pub fn encrypt_symmetric_s2k(
     }
 }
 
-// 🔓 調用本地 GPG 進行二進位位元組解密（原生支援公鑰或對稱密鑰解密）
-pub fn decrypt_bytes_with_gpg(encrypted_text: &str, passphrase_opt: Option<&str>) -> Result<Vec<u8>, String> {
+// 調用本地 GPG 進行二進位位元組解密（密碼透過安全管道傳遞，不寫入 argv）
+pub fn decrypt_bytes_with_gpg(
+    encrypted_text: &str,
+    passphrase_opt: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("gpg");
+    apply_gpg_tty(&mut cmd);
     cmd.arg("--batch").arg("--yes");
 
+    #[cfg(unix)]
+    let pass_pipe = if let Some(pass) = passphrase_opt {
+        let p = PassphrasePipe::new(pass)?;
+        cmd.arg("--pinentry-mode")
+            .arg("loopback")
+            .arg("--passphrase-fd")
+            .arg(p.fd().to_string());
+        Some(p)
+    } else {
+        None
+    };
+
+    #[cfg(not(unix))]
     if let Some(pass) = passphrase_opt {
         cmd.arg("--passphrase").arg(pass);
     }
 
-    cmd.arg("--decrypt")
+    let mut child = cmd
+        .arg("--decrypt")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("無法調用 GPG 解密核心: {}", e))?;
 
-    let mut child = cmd.spawn().map_err(|e| format!("無法調用 GPG 解密核心: {}", e))?;
+    #[cfg(unix)]
+    drop(pass_pipe);
 
     if let Some(mut stdin) = child.stdin.take() {
         let payload = encrypted_text.as_bytes().to_vec();
@@ -192,7 +332,7 @@ pub fn decrypt_bytes_with_gpg(encrypted_text: &str, passphrase_opt: Option<&str>
     }
 }
 
-// 🔓 調用本地 GPG 進行純文字解密
+// 調用本地 GPG 進行純文字解密
 pub fn decrypt_with_gpg(encrypted_text: &str) -> Result<String, String> {
     let bytes = decrypt_bytes_with_gpg(encrypted_text, None)?;
     String::from_utf8(bytes).map_err(|e| format!("編碼轉換錯誤: {}", e))
@@ -204,11 +344,7 @@ pub fn calculate_gpg_layer(filename: &str) -> u32 {
     let mut current = filename;
     while current.ends_with(".gpg") || current.ends_with(".asc") {
         count += 1;
-        if current.ends_with(".gpg") {
-            current = &current[..current.len() - 4];
-        } else {
-            current = &current[..current.len() - 4];
-        }
+        current = &current[..current.len() - 4];
     }
     count
 }

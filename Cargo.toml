@@ -11,12 +11,11 @@ path = "src/lib.rs"
 inherits = "release"
 lto = "thin"
 
-# 👈 核心：確保二進位主程式與函式庫 lib 同時共享依賴套件
+# 核心依賴（精簡適合 NixOS 建置：移除未使用的 tokio，切換 reqwest 為系統 native-tls / OpenSSL）
 [dependencies]
-reqwest = { version = "0.13.4", features = ["blocking", "json"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "native-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = "0.4.45"
-tokio = { version = "1.53.1", features = ["full"] }
 libc = "0.2"
 sha2 = "0.10"

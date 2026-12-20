@@ -3,3 +3,9 @@ dist
 .env
 .env.local
 /target
+/a
+token.gpg
+*.pid
+*.state
+*.sock
+result

@@ -22,8 +22,20 @@ in {
       default = true;
       description = ''
         自動在 NixOS 啟用並正確調配 GnuPG Agent 與 pinentry-curses 互動式終端口令輸入。
-        解決 NixOS 預設環境下 GPG 缺少 agent 導致加密/解密卡死的問題。
+        同時於互動式 Shell 自動設定 GPG_TTY，避免加密/解密卡死。
       '';
+    };
+
+    configFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "選填：覆蓋統一設定檔路徑 (A_CONFIG)，可指向只讀的 /nix/store 路徑以進行聲明式配置。";
+    };
+
+    tokenFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "選填：指定 GitHub Token 檔案路徑 (A_TOKEN_FILE)，相容 sops-nix / agenix / systemd LoadCredential。";
     };
 
     web = {
@@ -66,7 +78,7 @@ in {
       dataDir = mkOption {
         type = types.str;
         default = "/var/lib/cyber-note";
-        description = "Cyber-NOte Web 服務的工作與狀態目錄。";
+        description = "Cyber-NOte Web 服務的工作、設定與狀態目錄。";
       };
 
       noteDir = mkOption {
@@ -81,12 +93,18 @@ in {
     # 1. 注入全域系統指令：系統所有使用者皆可直接在終端執行 a 與 cyber-note
     environment.systemPackages = [ cfg.package ];
 
-    # 2. 自動配置 NixOS GPG 代理 (嚴格遵循密碼學分離，不劫持 SSH agent)
+    # 2. 自動配置 NixOS GPG 代理與 GPG_TTY（嚴格遵循密碼學分離，不劫持 SSH agent）
     programs.gnupg.agent = mkIf cfg.enableGpgAgent {
       enable = true;
       pinentryPackage = mkDefault pkgs.pinentry-curses;
       enableSSHSupport = mkDefault false;
     };
+
+    environment.interactiveShellInit = mkIf cfg.enableGpgAgent ''
+      if [ -t 0 ] && [ -z "''${GPG_TTY:-}" ] && command -v tty >/dev/null 2>&1; then
+        export GPG_TTY="$(tty 2>/dev/null || true)"
+      fi
+    '';
 
     # 3. 最小權限系統使用者與群組 (僅於使用預設 cyber-note 帳號時自動建立)
     users.users = mkIf (cfg.web.enable && isDefaultUser) {
@@ -124,7 +142,15 @@ in {
         CYBER_NOTE_BIND = cfg.web.host;
       } // optionalAttrs isDefaultUser {
         HOME = cfg.web.dataDir;
+        XDG_CONFIG_HOME = "${cfg.web.dataDir}/.config";
         XDG_DATA_HOME = cfg.web.dataDir;
+        XDG_STATE_HOME = cfg.web.dataDir;
+      } // optionalAttrs (isDefaultUser && isDefaultDataDir) {
+        XDG_RUNTIME_DIR = "/run/cyber-note";
+      } // optionalAttrs (cfg.configFile != null) {
+        A_CONFIG = cfg.configFile;
+      } // optionalAttrs (cfg.tokenFile != null) {
+        A_TOKEN_FILE = cfg.tokenFile;
       } // optionalAttrs (cfg.web.noteDir != null) {
         A_NOTE_DIR = cfg.web.noteDir;
       };
@@ -145,6 +171,8 @@ in {
       } // optionalAttrs isDefaultDataDir {
         StateDirectory = "cyber-note";
         StateDirectoryMode = "0700";
+        RuntimeDirectory = "cyber-note";
+        RuntimeDirectoryMode = "0700";
       } // optionalAttrs (isDefaultUser && cfg.web.group != "") {
         Group = cfg.web.group;
       };

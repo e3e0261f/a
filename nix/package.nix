@@ -2,13 +2,8 @@
 , stdenv
 , rustPlatform
 , pkg-config
-, cmake
 , openssl
-, aws-lc ? null
-, symlinkJoin
 , gnupg
-, coreutils
-, which
 , xdg-utils
 , cacert
 , makeWrapper
@@ -18,7 +13,7 @@
 let
   lockFilePath = ../Cargo.lock;
 
-  # 過濾不必要的建置暫存與巨大目錄，加速 Nix Store 拷貝
+  # 過濾建置暫存與本機敏感檔案，避免將密鑰/二進位拷貝進全域可讀的 /nix/store
   cleanSrc = lib.cleanSourceWith {
     src = ./..;
     filter = path: type:
@@ -32,6 +27,7 @@ let
           ))
          && !(type == "regular" && (
             baseName == "a" ||
+            baseName == "token.gpg" ||
             lib.hasSuffix ".sock" baseName ||
             lib.hasSuffix ".pid" baseName ||
             lib.hasSuffix ".state" baseName
@@ -58,47 +54,32 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     pkg-config
-    cmake
     makeWrapper
   ];
 
-  # reqwest 0.13 預設使用 rustls + aws-lc-rs (aws-lc-sys)
-  # 僅在存在系統 aws-lc 時注入，避免 pkg-config 誤將 OpenSSL 3 當成 AWS-LC
-  buildInputs =
-    (if aws-lc != null then [ aws-lc ] else [ openssl ])
-    ++ lib.optionals stdenv.isDarwin (
-      if darwin != null && darwin ? apple_sdk then [
-        darwin.apple_sdk.frameworks.Security
-        darwin.apple_sdk.frameworks.SystemConfiguration
-      ] else [ ]
-    );
+  # 使用系統 OpenSSL（配合 Cargo.toml 的 reqwest native-tls），
+  # 完全避開 aws-lc-sys / cmake / perl 編譯失敗與龐大依賴
+  buildInputs = [
+    openssl
+  ] ++ lib.optionals stdenv.isDarwin (
+    if darwin != null && darwin ? apple_sdk then [
+      darwin.apple_sdk.frameworks.Security
+      darwin.apple_sdk.frameworks.SystemConfiguration
+    ] else [ ]
+  );
 
-  # 適配 Nixpkgs 預設的 AWS_LC_SYS_USE_SYSTEM=1：
-  # 有系統 aws-lc 時合併 dev/lib 輸出並指向 AWS_LC_SYS_SYSTEM_DIR；否則允許從源碼編譯
-  env =
-    if aws-lc != null then {
-      AWS_LC_SYS_SYSTEM_DIR = symlinkJoin {
-        name = "aws-lc-prefix";
-        paths = [ (lib.getDev aws-lc) (lib.getLib aws-lc) ];
-      };
-    } else {
-      AWS_LC_SYS_USE_SYSTEM = "0";
-    };
-
-  # 執行建置後的 NixOS 深度適配與運行時環境包裹
+  # 執行建置後的 NixOS 適配與運行時環境包裹
   postInstall = ''
     if [ ! -f "$out/bin/a" ]; then
       echo "❌ 找不到編譯產出之 a 二進位檔"
       exit 1
     fi
 
-    # 🛡️ 自動包裹運行時必要工具鏈與預設 TLS 憑證庫
-    # (Web 引擎為 Rust 原生零依賴，無需打包 Node.js，大幅縮減 Nix 閉包體積)
+    # 僅包裹實際會調用的外部工具與預設 TLS 憑證庫
+    # (行程終止已改用 libc::kill；Web 引擎為 Rust 原生零依賴，無需打包 Node.js)
     wrapProgram "$out/bin/a" \
       --prefix PATH : ${lib.makeBinPath [
         gnupg
-        coreutils
-        which
         xdg-utils
       ]} \
       --set-default SSL_CERT_FILE "${cacert}/etc/ssl/certs/ca-bundle.crt"

@@ -225,34 +225,69 @@ check_rust_edition_2024() {
   return 1
 }
 
-# 確保 Cargo.lock 存在（nix-build / nix-env 必要）
+# 確保 Cargo.lock 存在且與當前依賴相容（nix-build / nix-env 必要）
 ensure_cargo_lock() {
-  if [[ -f "$SCRIPT_DIR/Cargo.lock" ]]; then
-    HAS_LOCK=1
-    ok "Cargo.lock 已就緒。"
-    return 0
+  local need_regen=0
+  local lock_path="$SCRIPT_DIR/Cargo.lock"
+
+  if [[ -f "$lock_path" ]]; then
+    if grep -qE 'name = "(aws-lc-sys|tokio)"' "$lock_path" 2>/dev/null; then
+      warn "偵測到舊版 Cargo.lock 仍引用已移除的依賴（aws-lc-sys / tokio），正在自動重新產生..."
+      need_regen=1
+    else
+      HAS_LOCK=1
+      ok "Cargo.lock 已就緒。"
+      return 0
+    fi
+  else
+    info "正在產生 Cargo.lock（Nix 可重現建置必要檔）..."
+    need_regen=1
   fi
 
-  info "正在產生 Cargo.lock（Nix 可重現建置必要檔）..."
-  if [[ "$HAS_CARGO" -eq 1 ]] && check_rust_edition_2024; then
-    cargo generate-lockfile
-  elif [[ "$HAS_NIX_SHELL" -eq 1 ]]; then
-    nix-shell "$SCRIPT_DIR/shell.nix" --run "cargo generate-lockfile"
-  elif [[ "$HAS_CARGO" -eq 1 ]]; then
-    warn "偵測到 Rust 版本低於 1.85，仍嘗試產生 Cargo.lock..."
-    cargo generate-lockfile
-  else
-    err "無法產生 Cargo.lock：未找到 nix-shell 或 Rust/Cargo。"
-    err "請先在 NixOS 啟用 nix-shell 或安裝 Rust (>= 1.85)，然後重試。"
-    return 1
-  fi
+  if [[ "$need_regen" -eq 1 ]]; then
+    local lock_bak=""
+    if [[ -f "$lock_path" ]]; then
+      lock_bak="${lock_path}.bak.$$"
+      cp -f "$lock_path" "$lock_bak"
+      rm -f "$lock_path"
+    fi
 
-  if [[ -f "$SCRIPT_DIR/Cargo.lock" ]]; then
-    HAS_LOCK=1
-    ok "Cargo.lock 已成功產生。"
-  else
-    err "Cargo.lock 產生失敗。"
-    return 1
+    local gen_ok=0
+    if [[ "$HAS_CARGO" -eq 1 ]] && check_rust_edition_2024; then
+      if cargo generate-lockfile; then
+        gen_ok=1
+      fi
+    elif [[ "$HAS_NIX_SHELL" -eq 1 ]]; then
+      if nix-shell "$SCRIPT_DIR/shell.nix" --run "cargo generate-lockfile"; then
+        gen_ok=1
+      fi
+    elif [[ "$HAS_CARGO" -eq 1 ]]; then
+      warn "偵測到 Rust 版本低於 1.85，仍嘗試產生 Cargo.lock..."
+      if cargo generate-lockfile; then
+        gen_ok=1
+      fi
+    else
+      if [[ -n "$lock_bak" ]]; then
+        mv -f "$lock_bak" "$lock_path"
+      fi
+      err "無法產生 Cargo.lock：未找到 nix-shell 或 Rust/Cargo。"
+      err "請先在 NixOS 啟用 nix-shell 或安裝 Rust (>= 1.85)，然後重試。"
+      return 1
+    fi
+
+    if [[ "$gen_ok" -eq 1 && -f "$lock_path" ]]; then
+      if [[ -n "$lock_bak" ]]; then
+        rm -f "$lock_bak"
+      fi
+      HAS_LOCK=1
+      ok "Cargo.lock 已成功更新。"
+    else
+      if [[ -n "$lock_bak" ]]; then
+        mv -f "$lock_bak" "$lock_path"
+      fi
+      err "Cargo.lock 產生失敗。"
+      return 1
+    fi
   fi
 }
 
@@ -266,9 +301,11 @@ check_path_hint() {
 }
 
 post_install_verify() {
+  local data_dir="${XDG_DATA_HOME:-${HOME:-.}/.local/share}/cyber-note"
   echo ""
   if command -v a >/dev/null 2>&1; then
     ok "驗證成功：a 指令已就緒 -> $(command -v a)"
+    info "持久化設定已完整保留（不會因更新被重置）：${CONFIG_OUT_DIR}/config.json | ${data_dir}"
     info "提示: 首次使用可執行 'a --init' 進行 GPG 金鑰與 Gist 初始配置。"
   else
     warn "目前 Shell 的 PATH 中尚未看到 'a'（可能需要重新開啟終端或執行 hash -r）。"
@@ -360,6 +397,27 @@ sync_github_repo() {
   new_head="$(git rev-parse HEAD 2>/dev/null || true)"
   if [[ "$old_head" != "$new_head" ]]; then
     ok "代碼已更新至最新版本: $(git log -1 --oneline)"
+    if [[ -n "$old_head" && -n "$new_head" ]]; then
+      echo "------------------------------------------------------------"
+      info "更新內容對比 (${old_head:0:7}..${new_head:0:7}):"
+      git log --oneline "${old_head}..${new_head}" || true
+      echo ""
+      git diff --stat "${old_head}..${new_head}" || true
+      echo ""
+      local diff_lines="0"
+      diff_lines="$(git diff "${old_head}..${new_head}" 2>/dev/null | wc -l | tr -d ' ')"
+      local color_flag="--no-color"
+      if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+        color_flag="--color=always"
+      fi
+      if [[ "${diff_lines:-0}" -le 200 ]]; then
+        git diff "$color_flag" "${old_head}..${new_head}" || true
+      else
+        git diff "$color_flag" "${old_head}..${new_head}" | head -n 200 || true
+        info "完整 diff 共 ${diff_lines} 行，已顯示前 200 行（查看全部: git diff ${old_head:0:7}..${new_head:0:7}）"
+      fi
+      echo "------------------------------------------------------------"
+    fi
   else
     ok "已是最新代碼: $(git log -1 --oneline)"
   fi
@@ -444,8 +502,12 @@ deploy_nixos_module() {
   services.cyber-note = {
     enable = true;
 
-    # 自動啟用 GnuPG Agent 與 pinentry-curses（不劫持 SSH agent）
+    # 自動啟用 GnuPG Agent、pinentry-curses 與 GPG_TTY（不劫持 SSH agent）
     enableGpgAgent = true;
+
+    # 選填：對接聲明式只讀配置 (A_CONFIG) 或外部密鑰 (sops-nix / agenix -> A_TOKEN_FILE)
+    # configFile = "/etc/cyber-note/config.json";
+    # tokenFile = "/run/secrets/github_token";
 
     # 可選：啟用 Rust 原生 Web 管理後台 Systemd 守護服務
     web = {
@@ -490,7 +552,6 @@ deploy_local_cargo() {
   mkdir -p "$LOCAL_BIN_DIR"
   install -m 0755 "$SCRIPT_DIR/target/release/a" "${LOCAL_BIN_DIR}/a"
   ln -sf "${LOCAL_BIN_DIR}/a" "${LOCAL_BIN_DIR}/cyber-note"
-  cp -f "$SCRIPT_DIR/target/release/a" "$SCRIPT_DIR/a"
 
   ok "已安裝至 ${LOCAL_BIN_DIR}/a 與 ${LOCAL_BIN_DIR}/cyber-note"
   check_path_hint "$LOCAL_BIN_DIR"
