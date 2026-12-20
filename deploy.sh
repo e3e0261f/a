@@ -302,9 +302,56 @@ check_path_hint() {
 
 post_install_verify() {
   local data_dir="${XDG_DATA_HOME:-${HOME:-.}/.local/share}/cyber-note"
+  local commit_info=""
+  if git -C "$SCRIPT_DIR" rev-parse --short HEAD >/dev/null 2>&1; then
+    commit_info="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD)"
+  fi
+
+  hash -r 2>/dev/null || true
   echo ""
   if command -v a >/dev/null 2>&1; then
-    ok "驗證成功：a 指令已就緒 -> $(command -v a)"
+    local resolved_a=""
+    resolved_a="$(command -v a)"
+    if [[ -n "$commit_info" ]]; then
+      ok "驗證成功：a 指令已就緒 -> ${resolved_a} (commit ${commit_info})"
+    else
+      ok "驗證成功：a 指令已就緒 -> ${resolved_a}"
+    fi
+
+    # 偵測 PATH 中是否存在多個舊版 a 覆蓋新版（例如 ~/.local/bin/a 遮蔽 ~/.nix-profile/bin/a）
+    local found_paths=()
+    local p=""
+    local old_ifs="$IFS"
+    IFS=":"
+    for p in $PATH; do
+      if [[ -n "$p" && -x "$p/a" && ! -d "$p/a" ]]; then
+        local dup=0
+        local existing=""
+        for existing in "${found_paths[@]+"${found_paths[@]}"}"; do
+          if [[ "$existing" == "$p/a" ]]; then
+            dup=1
+            break
+          fi
+        done
+        if [[ "$dup" -eq 0 ]]; then
+          found_paths+=("$p/a")
+        fi
+      fi
+    done
+    IFS="$old_ifs"
+
+    if [[ "${#found_paths[@]}" -gt 1 ]]; then
+      warn "偵測到 PATH 中存在多個 'a'，目前實際執行的是第一個："
+      local fp=""
+      for fp in "${found_paths[@]}"; do
+        echo "   - $fp"
+      done
+      if [[ "$MODE" == "nix-env" && "$resolved_a" == "${LOCAL_BIN_DIR}/a" ]]; then
+        warn "舊版 ${LOCAL_BIN_DIR}/a 正在遮蔽 nix-env 安裝的版本！請執行："
+        echo "   rm -f '${LOCAL_BIN_DIR}/a' '${LOCAL_BIN_DIR}/cyber-note' && hash -r"
+      fi
+    fi
+
     info "持久化設定已完整保留（不會因更新被重置）：${CONFIG_OUT_DIR}/config.json | ${data_dir}"
     info "提示: 首次使用可執行 'a --init' 進行 GPG 金鑰與 Gist 初始配置。"
   else
