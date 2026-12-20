@@ -446,23 +446,16 @@ sync_github_repo() {
     ok "代碼已更新至最新版本: $(git log -1 --oneline)"
     if [[ -n "$old_head" && -n "$new_head" ]]; then
       echo "------------------------------------------------------------"
-      info "更新內容對比 (${old_head:0:7}..${new_head:0:7}):"
+      info "更新內容摘要 (${old_head:0:7}..${new_head:0:7}):"
       git log --oneline "${old_head}..${new_head}" || true
       echo ""
-      git diff --stat "${old_head}..${new_head}" || true
-      echo ""
-      local diff_lines="0"
-      diff_lines="$(git diff "${old_head}..${new_head}" 2>/dev/null | wc -l | tr -d ' ')"
       local color_flag="--no-color"
       if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
         color_flag="--color=always"
       fi
-      if [[ "${diff_lines:-0}" -le 200 ]]; then
-        git diff "$color_flag" "${old_head}..${new_head}" || true
-      else
-        git diff "$color_flag" "${old_head}..${new_head}" | head -n 200 || true
-        info "完整 diff 共 ${diff_lines} 行，已顯示前 200 行（查看全部: git diff ${old_head:0:7}..${new_head:0:7}）"
-      fi
+      git diff "$color_flag" --name-status "${old_head}..${new_head}" || true
+      git diff --shortstat "${old_head}..${new_head}" || true
+      info "如需查看完整差異: git diff ${old_head:0:7}..${new_head:0:7}"
       echo "------------------------------------------------------------"
     fi
   else
@@ -490,17 +483,70 @@ sync_github_repo() {
 # ──────────────────────────────────────────
 # 各部署模式實作
 # ──────────────────────────────────────────
+is_nix_profile_manifest() {
+  local xdg_profile="${XDG_STATE_HOME:-${HOME:-.}/.local/state}/nix/profiles/profile"
+  if [[ -f "${xdg_profile}/manifest.json" ]]; then
+    return 0
+  fi
+  if [[ -e "${HOME:-.}/.nix-profile" ]]; then
+    local resolved=""
+    resolved="$(readlink -f "${HOME:-.}/.nix-profile" 2>/dev/null || true)"
+    if [[ -n "$resolved" && -f "${resolved}/manifest.json" ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+remove_cyber_note_from_nix_profile() {
+  nix --extra-experimental-features nix-command profile remove --regex '.*cyber-note.*' >/dev/null 2>&1 || true
+  local old_sp=""
+  local list_out=""
+  list_out="$(nix --extra-experimental-features nix-command profile list 2>/dev/null || true)"
+  if [[ -n "$list_out" ]]; then
+    while IFS= read -r old_sp; do
+      if [[ -n "$old_sp" ]]; then
+        nix --extra-experimental-features nix-command profile remove "$old_sp" >/dev/null 2>&1 || true
+      fi
+    done < <(printf '%s\n' "$list_out" | grep -oE '/nix/store/[^[:space:]]*cyber-note[^[:space:]]*' | sort -u || true)
+  fi
+}
+
 deploy_nix_env() {
-  if [[ "$HAS_NIX_ENV" -ne 1 ]]; then
-    err "未偵測到 nix-env 指令，無法執行 --nix-env 安裝。"
+  if [[ "$HAS_NIX_ENV" -ne 1 && "$HAS_NIX_BUILD" -ne 1 ]]; then
+    err "未偵測到 nix-env / nix-build 指令，無法執行 Nix 安裝。"
     err "可改用 './deploy.sh --local' 進行 Cargo 本地安裝。"
     exit 1
   fi
 
   ensure_cargo_lock
 
-  info "正在透過傳統 nix-env 編譯並安裝 Cyber-NOte (a)..."
-  nix-env -if "$SCRIPT_DIR"
+  if is_nix_profile_manifest; then
+    if [[ "$HAS_NIX_BUILD" -ne 1 ]] || ! command -v nix >/dev/null 2>&1; then
+      err "偵測到現有 profile 為 manifest.json 格式（與 nix-env 不相容），但缺少 nix-build 或 nix 指令。"
+      exit 1
+    fi
+    info "偵測到現有 profile 為 manifest.json 格式，改以傳統 nix-build（無 Flake）建置並更新至既有 profile..."
+    local store_path=""
+    store_path="$(nix-build --no-out-link "$SCRIPT_DIR" | tail -n1)"
+    if [[ -z "$store_path" || ! -x "${store_path}/bin/a" ]]; then
+      err "nix-build 未產生有效的 ${store_path}/bin/a"
+      exit 1
+    fi
+    remove_cyber_note_from_nix_profile
+    if ! nix --extra-experimental-features nix-command profile install "$store_path" 2>/dev/null; then
+      nix --extra-experimental-features nix-command profile add "$store_path"
+    fi
+  else
+    if [[ "$HAS_NIX_ENV" -ne 1 ]]; then
+      err "未偵測到 nix-env 指令，無法執行 --nix-env 安裝。"
+      err "可改用 './deploy.sh --local' 進行 Cargo 本地安裝。"
+      exit 1
+    fi
+    info "正在透過傳統 nix-env 編譯並安裝 Cyber-NOte (a)..."
+    nix-env -if "$SCRIPT_DIR"
+  fi
+
   ok "Cyber-NOte (a 與 cyber-note) 已成功安裝至使用者環境！"
   echo "   啟動 CLI 狀態: a"
   echo "   啟動原生 Web : a --web"
@@ -608,7 +654,13 @@ deploy_local_cargo() {
 uninstall_all() {
   local removed=0
 
-  if [[ "$HAS_NIX_ENV" -eq 1 ]]; then
+  if is_nix_profile_manifest && command -v nix >/dev/null 2>&1; then
+    if nix --extra-experimental-features nix-command profile list 2>/dev/null | grep -q 'cyber-note'; then
+      info "正在從 nix profile 移除 cyber-note..."
+      remove_cyber_note_from_nix_profile
+      removed=1
+    fi
+  elif [[ "$HAS_NIX_ENV" -eq 1 ]]; then
     if nix-env -q 2>/dev/null | grep -q '^cyber-note'; then
       info "正在從 nix-env 移除 cyber-note..."
       nix-env -e cyber-note
