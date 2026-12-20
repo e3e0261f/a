@@ -300,6 +300,9 @@ check_path_hint() {
   fi
 }
 
+INSTALLED_A_PATH=""
+REMOVED_SHADOW_LOCAL=0
+
 post_install_verify() {
   local data_dir="${XDG_DATA_HOME:-${HOME:-.}/.local/share}/cyber-note"
   local commit_info=""
@@ -309,54 +312,54 @@ post_install_verify() {
 
   hash -r 2>/dev/null || true
   echo ""
-  if command -v a >/dev/null 2>&1; then
-    local resolved_a=""
-    resolved_a="$(command -v a)"
-    if [[ -n "$commit_info" ]]; then
-      ok "驗證成功：a 指令已就緒 -> ${resolved_a} (commit ${commit_info})"
-    else
-      ok "驗證成功：a 指令已就緒 -> ${resolved_a}"
+  if ! command -v a >/dev/null 2>&1; then
+    err "驗證失敗：目前 PATH 中找不到剛安裝的 'a' 指令！"
+    if [[ -n "$INSTALLED_A_PATH" ]]; then
+      err "本次安裝位置: $INSTALLED_A_PATH"
     fi
-
-    # 偵測 PATH 中是否存在多個舊版 a 覆蓋新版（例如 ~/.local/bin/a 遮蔽 ~/.nix-profile/bin/a）
-    local found_paths=()
-    local p=""
-    local old_ifs="$IFS"
-    IFS=":"
-    for p in $PATH; do
-      if [[ -n "$p" && -x "$p/a" && ! -d "$p/a" ]]; then
-        local dup=0
-        local existing=""
-        for existing in "${found_paths[@]+"${found_paths[@]}"}"; do
-          if [[ "$existing" == "$p/a" ]]; then
-            dup=1
-            break
-          fi
-        done
-        if [[ "$dup" -eq 0 ]]; then
-          found_paths+=("$p/a")
-        fi
-      fi
-    done
-    IFS="$old_ifs"
-
-    if [[ "${#found_paths[@]}" -gt 1 ]]; then
-      warn "偵測到 PATH 中存在多個 'a'，目前實際執行的是第一個："
-      local fp=""
-      for fp in "${found_paths[@]}"; do
-        echo "   - $fp"
-      done
-      if [[ "$MODE" == "nix-env" && "$resolved_a" == "${LOCAL_BIN_DIR}/a" ]]; then
-        warn "舊版 ${LOCAL_BIN_DIR}/a 正在遮蔽 nix-env 安裝的版本！請執行："
-        echo "   rm -f '${LOCAL_BIN_DIR}/a' '${LOCAL_BIN_DIR}/cyber-note' && hash -r"
-      fi
-    fi
-
-    info "持久化設定已完整保留（不會因更新被重置）：${CONFIG_OUT_DIR}/config.json | ${data_dir}"
-    info "提示: 首次使用可執行 'a --init' 進行 GPG 金鑰與 Gist 初始配置。"
-  else
-    warn "目前 Shell 的 PATH 中尚未看到 'a'（可能需要重新開啟終端或執行 hash -r）。"
+    exit 1
   fi
+
+  local resolved_a=""
+  resolved_a="$(command -v a)"
+  local actual_real=""
+  actual_real="$(readlink -f "$resolved_a" 2>/dev/null || printf '%s' "$resolved_a")"
+
+  if [[ -n "$INSTALLED_A_PATH" ]]; then
+    local expected_real=""
+    expected_real="$(readlink -f "$INSTALLED_A_PATH" 2>/dev/null || printf '%s' "$INSTALLED_A_PATH")"
+    if [[ "$actual_real" != "$expected_real" ]]; then
+      err "驗證失敗：執行 'a' 實際會跑到舊版/其他路徑，而非本次剛安裝的新版！"
+      echo "   本次安裝位置: ${INSTALLED_A_PATH} -> ${expected_real}"
+      echo "   目前實際執行: ${resolved_a} -> ${actual_real}"
+      local p=""
+      local old_ifs="$IFS"
+      IFS=":"
+      for p in $PATH; do
+        if [[ -n "$p" && -x "$p/a" && ! -d "$p/a" ]]; then
+          echo "   PATH 候選: $p/a"
+        fi
+      done
+      IFS="$old_ifs"
+      exit 1
+    fi
+  fi
+
+  if [[ -n "$commit_info" ]]; then
+    ok "驗證成功：執行 'a' 將使用本次剛安裝的新版 -> ${resolved_a} (commit ${commit_info})"
+  else
+    ok "驗證成功：執行 'a' 將使用本次剛安裝的新版 -> ${resolved_a}"
+  fi
+  if [[ "$actual_real" != "$resolved_a" ]]; then
+    printf "   指向目標: %s\n" "$actual_real"
+  fi
+
+  if [[ "$REMOVED_SHADOW_LOCAL" -eq 1 ]]; then
+    warn "已自動移除遮蔽新版的舊版 ${LOCAL_BIN_DIR}/a；若目前終端剛執行過舊版 a，請執行 hash -r 或重開終端。"
+  fi
+
+  info "持久化設定已完整保留（不會因更新被重置）：${CONFIG_OUT_DIR}/config.json | ${data_dir}"
+  info "提示: 首次使用可執行 'a --init' 進行 GPG 金鑰與 Gist 初始配置。"
 }
 
 # ──────────────────────────────────────────
@@ -508,7 +511,27 @@ remove_cyber_note_from_nix_profile() {
       if [[ -n "$old_sp" ]]; then
         nix --extra-experimental-features nix-command profile remove "$old_sp" >/dev/null 2>&1 || true
       fi
-    done < <(printf '%s\n' "$list_out" | grep -oE '/nix/store/[^[:space:]]*cyber-note[^[:space:]]*' | sort -u || true)
+    done < <(printf '%s\n' "$list_out" | grep -oE '/nix/store/[^[:space:]]*-(cyber-note|a-[0-9])[^[:space:]]*' | sort -u || true)
+  fi
+}
+
+cleanup_shadowing_local_bin() {
+  local nix_bin_a="$1"
+  if [[ -x "$nix_bin_a" ]]; then
+    if [[ -e "${LOCAL_BIN_DIR}/a" || -L "${LOCAL_BIN_DIR}/a" ]]; then
+      local local_real=""
+      local nix_real=""
+      local_real="$(readlink -f "${LOCAL_BIN_DIR}/a" 2>/dev/null || printf '%s' "${LOCAL_BIN_DIR}/a")"
+      nix_real="$(readlink -f "$nix_bin_a" 2>/dev/null || printf '%s' "$nix_bin_a")"
+      if [[ "$local_real" != "$nix_real" ]]; then
+        info "自動移除遮蔽新版的舊版二進位: ${LOCAL_BIN_DIR}/a"
+        rm -f "${LOCAL_BIN_DIR}/a"
+        REMOVED_SHADOW_LOCAL=1
+      fi
+    fi
+    if [[ -e "${LOCAL_BIN_DIR}/cyber-note" || -L "${LOCAL_BIN_DIR}/cyber-note" ]]; then
+      rm -f "${LOCAL_BIN_DIR}/cyber-note"
+    fi
   fi
 }
 
@@ -520,6 +543,8 @@ deploy_nix_env() {
   fi
 
   ensure_cargo_lock
+
+  local nix_profile_a="${HOME:-.}/.nix-profile/bin/a"
 
   if is_nix_profile_manifest; then
     if [[ "$HAS_NIX_BUILD" -ne 1 ]] || ! command -v nix >/dev/null 2>&1; then
@@ -534,8 +559,32 @@ deploy_nix_env() {
       exit 1
     fi
     remove_cyber_note_from_nix_profile
-    if ! nix --extra-experimental-features nix-command profile install "$store_path" 2>/dev/null; then
-      nix --extra-experimental-features nix-command profile add "$store_path"
+    local install_err=""
+    if ! install_err="$(nix --extra-experimental-features nix-command profile install "$store_path" 2>&1)"; then
+      local add_err=""
+      if ! add_err="$(nix --extra-experimental-features nix-command profile add "$store_path" 2>&1)"; then
+        err "寫入 Nix profile 失敗："
+        printf '%s\n' "$install_err" >&2
+        if [[ "$add_err" != "$install_err" ]]; then
+          printf '%s\n' "$add_err" >&2
+        fi
+        exit 1
+      fi
+    fi
+
+    if [[ ! -x "$nix_profile_a" ]]; then
+      err "安裝後找不到 ${nix_profile_a}，請確認 Nix profile 狀態。"
+      exit 1
+    fi
+    local profile_real=""
+    local built_real=""
+    profile_real="$(readlink -f "$nix_profile_a" 2>/dev/null || printf '%s' "$nix_profile_a")"
+    built_real="$(readlink -f "${store_path}/bin/a" 2>/dev/null || printf '%s' "${store_path}/bin/a")"
+    if [[ "$profile_real" != "$built_real" ]]; then
+      err "profile 指向的不是本次剛建置的新版！"
+      echo "   本次建置: ${built_real}"
+      echo "   profile : ${profile_real}"
+      exit 1
     fi
   else
     if [[ "$HAS_NIX_ENV" -ne 1 ]]; then
@@ -546,6 +595,9 @@ deploy_nix_env() {
     info "正在透過傳統 nix-env 編譯並安裝 Cyber-NOte (a)..."
     nix-env -if "$SCRIPT_DIR"
   fi
+
+  cleanup_shadowing_local_bin "$nix_profile_a"
+  INSTALLED_A_PATH="$nix_profile_a"
 
   ok "Cyber-NOte (a 與 cyber-note) 已成功安裝至使用者環境！"
   echo "   啟動 CLI 狀態: a"
@@ -645,6 +697,7 @@ deploy_local_cargo() {
   mkdir -p "$LOCAL_BIN_DIR"
   install -m 0755 "$SCRIPT_DIR/target/release/a" "${LOCAL_BIN_DIR}/a"
   ln -sf "${LOCAL_BIN_DIR}/a" "${LOCAL_BIN_DIR}/cyber-note"
+  INSTALLED_A_PATH="${LOCAL_BIN_DIR}/a"
 
   ok "已安裝至 ${LOCAL_BIN_DIR}/a 與 ${LOCAL_BIN_DIR}/cyber-note"
   check_path_hint "$LOCAL_BIN_DIR"
