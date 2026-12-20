@@ -29,6 +29,8 @@ pub struct UserPreferences {
     pub default_raw_upload: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_icons: BTreeMap<String, String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }

@@ -153,6 +153,73 @@ pub fn list_gist_files(token: &str, verbose: bool) -> Result<Vec<String>, String
     }
 }
 
+/// 單次請求獲取 Gist 檔案名稱與內容（供 `a -l` 識別每個檔案的加密金鑰圖示；超長截斷檔案僅拉取開頭封包）
+pub fn list_gist_files_with_content(
+    token: &str,
+    verbose: bool,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    let client = build_client();
+    let url = GameConfig::get_gist_url()?;
+
+    if verbose {
+        println!("  📡 [網路] 正在向 {} 掃描倉庫清單與密文標頭...", url);
+    }
+
+    let response = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", token))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send();
+
+    let res = match response {
+        Ok(r) => r,
+        Err(e) => {
+            return if e.is_timeout() {
+                Err("❌ 掃描請求超時：請檢查網路連線".to_string())
+            } else {
+                Err(format!("❌ 聯絡雲端失敗: {}", e))
+            };
+        }
+    };
+
+    if !res.status().is_success() {
+        return Err(format!("❌ 無法獲取雲端清單，狀態碼: {}", res.status()));
+    }
+
+    let text = res.text().map_err(|e| e.to_string())?;
+    let json_val: Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析 JSON 失敗: {}", e))?;
+
+    let files_obj = json_val["files"]
+        .as_object()
+        .ok_or_else(|| "❌ 解析 Gist 檔案架構失敗".to_string())?;
+
+    let mut result = Vec::with_capacity(files_obj.len());
+    for (name, meta) in files_obj {
+        let truncated = meta["truncated"].as_bool().unwrap_or(false);
+        let content_opt = if !truncated {
+            meta["content"].as_str().map(|s| s.to_string())
+        } else if let Some(raw_url) = meta["raw_url"].as_str() {
+            client
+                .get(raw_url)
+                .header("Authorization", format!("Bearer {}", token))
+                .header("Range", "bytes=0-4095")
+                .send()
+                .ok()
+                .filter(|r| r.status().is_success() || r.status().as_u16() == 206)
+                .and_then(|r| r.text().ok())
+        } else {
+            meta["content"].as_str().map(|s| s.to_string())
+        };
+        result.push((name.clone(), content_opt));
+    }
+
+    // 依檔名排序（與 GitHub Gist 顯示順序一致）
+    result.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(result)
+}
+
 // 🚀 創建全新 Gist 倉庫以完全銷毀、抹除既有修改歷史記錄 (Clean Slate History Purge)
 pub fn create_clean_slate_gist(
     files: &std::collections::HashMap<String, String>,

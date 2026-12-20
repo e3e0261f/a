@@ -348,3 +348,163 @@ pub fn calculate_gpg_layer(filename: &str) -> u32 {
     }
     count
 }
+
+#[derive(Clone, Debug)]
+pub struct LocalKeyInfo {
+    pub primary_id: String,
+    pub uid: Option<String>,
+}
+
+/// 一次載入本地 GPG keyring 的「金鑰/子金鑰 ID -> 主金鑰 ID 與 UID」對照表
+pub fn load_local_key_map() -> std::collections::BTreeMap<String, LocalKeyInfo> {
+    let mut map = std::collections::BTreeMap::new();
+    let output = match Command::new("gpg")
+        .arg("--batch")
+        .arg("--no-tty")
+        .arg("--list-keys")
+        .arg("--with-colons")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return map,
+    };
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut current_primary: Option<String> = None;
+    let mut current_uid: Option<String> = None;
+    let mut current_ids: Vec<String> = Vec::new();
+
+    let flush = |map: &mut std::collections::BTreeMap<String, LocalKeyInfo>,
+                 primary: &mut Option<String>,
+                 uid: &mut Option<String>,
+                 ids: &mut Vec<String>| {
+        if let Some(pid) = primary.take() {
+            let info = LocalKeyInfo {
+                primary_id: pid.clone(),
+                uid: uid.take(),
+            };
+            map.insert(pid, info.clone());
+            for id in ids.drain(..) {
+                map.insert(id, info.clone());
+            }
+        } else {
+            uid.take();
+            ids.clear();
+        }
+    };
+
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.is_empty() {
+            continue;
+        }
+        match fields[0] {
+            "pub" => {
+                flush(&mut map, &mut current_primary, &mut current_uid, &mut current_ids);
+                if fields.len() > 4 && !fields[4].is_empty() {
+                    current_primary = Some(fields[4].to_uppercase());
+                }
+            }
+            "sub" => {
+                if fields.len() > 4 && !fields[4].is_empty() {
+                    current_ids.push(fields[4].to_uppercase());
+                }
+            }
+            "uid" => {
+                if current_uid.is_none() && fields.len() > 9 && !fields[9].is_empty() {
+                    current_uid = Some(fields[9].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut map, &mut current_primary, &mut current_uid, &mut current_ids);
+    map
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetectedEncryption {
+    /// 以 GPG 公鑰加密，攜帶封包中的 keyid（通常為加密子金鑰 16 位 hex）
+    PublicKey(String),
+    /// 以隱藏/匿名接收者 (--hidden-recipient) 加密
+    HiddenRecipient,
+    /// 以對稱密碼 (S2K) 加密
+    SymmetricS2k,
+    /// 未含 PGP 封裝標頭之明文內容
+    Plaintext,
+    /// 無法解析的 PGP 標頭或遠端內容不可讀
+    Unknown,
+}
+
+/// 僅解析 PGP 封包標頭識別加密金鑰，不觸發密碼輸入亦不執行解密
+pub fn detect_content_encryption(content: &str) -> DetectedEncryption {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with("-----BEGIN PGP MESSAGE-----")
+        && !content.contains("-----BEGIN PGP MESSAGE-----")
+    {
+        return DetectedEncryption::Plaintext;
+    }
+
+    let mut child = match Command::new("gpg")
+        .arg("--batch")
+        .arg("--no-tty")
+        .arg("--pinentry-mode")
+        .arg("cancel")
+        .arg("--list-packets")
+        .arg("--list-only")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return DetectedEncryption::Unknown,
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        // 僅餵入前 4KB 足以解析 tag 1 / tag 3 封包標頭，避免大檔案拖慢清單
+        let max_len = content.len().min(4096);
+        let payload = content.as_bytes()[..max_len].to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        });
+    }
+
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(_) => return DetectedEncryption::Unknown,
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    let mut has_symkey = false;
+    for line in stdout.lines() {
+        let l = line.trim();
+        if l.starts_with(":pubkey enc packet:") {
+            if let Some(idx) = l.find("keyid ") {
+                let raw_id = l[idx + 6..]
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_uppercase();
+                if !raw_id.is_empty() {
+                    if raw_id.chars().all(|c| c == '0') {
+                        return DetectedEncryption::HiddenRecipient;
+                    }
+                    return DetectedEncryption::PublicKey(raw_id);
+                }
+            }
+        } else if l.starts_with(":symkey enc packet:") {
+            has_symkey = true;
+        }
+    }
+
+    if has_symkey {
+        DetectedEncryption::SymmetricS2k
+    } else {
+        DetectedEncryption::Unknown
+    }
+}

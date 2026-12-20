@@ -10,13 +10,13 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
 use a::encrypt::{
-    calculate_gpg_layer, decrypt_bytes_with_gpg, decrypt_with_gpg, encrypt_symmetric_s2k,
-    encrypt_with_gpg, normalize_gpg_key_id, validate_gpg_key_not_ssh, verify_gpg_public_key,
-    DEFAULT_S2K_COUNT,
+    calculate_gpg_layer, decrypt_bytes_with_gpg, decrypt_with_gpg, detect_content_encryption,
+    encrypt_symmetric_s2k, encrypt_with_gpg, load_local_key_map, normalize_gpg_key_id,
+    validate_gpg_key_not_ssh, verify_gpg_public_key, DetectedEncryption, DEFAULT_S2K_COUNT,
 };
 use a::gist::{
     atomic_replace_gist_file, create_clean_slate_gist, delete_gist, delete_gist_file,
-    fetch_from_gist, list_gist_files, sync_to_gist,
+    fetch_from_gist, list_gist_files, list_gist_files_with_content, sync_to_gist,
 };
 use a::ledger::{compute_sha256, print_ledger_table, record_ledger_entry};
 use a::{
@@ -2123,27 +2123,137 @@ fn main() {
         return;
     }
 
-    // ✨ 8. 列出雲端檔案 (-l / --list)
+    // ✨ 8. 列出雲端檔案 (-l / --list)：以持久化圖示綁定對應 GPG 金鑰，底部顯示圖例
     if args.len() > 1 && (args[1] == "-l" || args[1] == "--list") {
+        const KEY_ICON_PALETTE: &[&str] = &[
+            "🔑", "💎", "🔷", "🟢", "🟠", "🟣", "🔺", "⭐",
+            "🌙", "🔥", "❄️", "⚡", "🎯", "🧭", "🛡️", "🍀",
+        ];
+
         match get_github_token(verbose) {
             Ok(token) => {
-                println!("📡 [雲端檢索] 正在掃描 GitHub Gist 倉庫檔案清單...");
-                match list_gist_files(&token, verbose) {
-                    Ok(files) => {
-                        println!("📋 雲端現有密文包裹清單 (共 {} 個)：", files.len());
+                match list_gist_files_with_content(&token, verbose) {
+                    Ok(entries) => {
+                        let key_map = load_local_key_map();
+                        let mut unified = GameConfig::read_unified_config();
+                        let mut icons_dirty = false;
+
+                        // 圖例項目：(群組ID, 顯示圖示, 標籤, 檔案數, 排序權重)
+                        let mut legend: std::collections::BTreeMap<
+                            String,
+                            (String, String, usize, u8),
+                        > = std::collections::BTreeMap::new();
+
+                        let mut assign_key_icon = |canonical_id: &str| -> String {
+                            if let Some(existing) = unified.preferences.key_icons.get(canonical_id)
+                            {
+                                return existing.clone();
+                            }
+                            let used: std::collections::HashSet<&str> = unified
+                                .preferences
+                                .key_icons
+                                .values()
+                                .map(String::as_str)
+                                .collect();
+                            let chosen = KEY_ICON_PALETTE
+                                .iter()
+                                .copied()
+                                .find(|icon| !used.contains(*icon))
+                                .unwrap_or_else(|| {
+                                    let idx = canonical_id
+                                        .bytes()
+                                        .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
+                                        % KEY_ICON_PALETTE.len();
+                                    KEY_ICON_PALETTE[idx]
+                                })
+                                .to_string();
+                            unified
+                                .preferences
+                                .key_icons
+                                .insert(canonical_id.to_string(), chosen.clone());
+                            icons_dirty = true;
+                            chosen
+                        };
+
+                        println!("雲端檔案清單 (共 {} 個)：", entries.len());
                         println!("------------------------------------------------------------");
-                        for file in files {
-                            paint_line(&format!("📦 {}", file), TerminalColor::Cyan);
+                        for (file_name, content_opt) in &entries {
+                            let enc = match content_opt {
+                                Some(c) => detect_content_encryption(c),
+                                None => DetectedEncryption::Unknown,
+                            };
+
+                            let (group_id, icon, label, sort_rank) = match enc {
+                                DetectedEncryption::PublicKey(packet_key_id) => {
+                                    if let Some(info) = key_map.get(&packet_key_id) {
+                                        let icon = assign_key_icon(&info.primary_id);
+                                        let lbl = match info.uid {
+                                            Some(ref u) => format!("{}  {}", info.primary_id, u),
+                                            None => info.primary_id.clone(),
+                                        };
+                                        (info.primary_id.clone(), icon, lbl, 0u8)
+                                    } else {
+                                        let icon = assign_key_icon(&packet_key_id);
+                                        let lbl = format!("{}  (未在本機匯入)", packet_key_id);
+                                        (packet_key_id, icon, lbl, 1u8)
+                                    }
+                                }
+                                DetectedEncryption::HiddenRecipient => (
+                                    "__hidden__".to_string(),
+                                    "🕵️".to_string(),
+                                    "匿名/隱藏接收者".to_string(),
+                                    2u8,
+                                ),
+                                DetectedEncryption::SymmetricS2k => (
+                                    "__s2k__".to_string(),
+                                    "🔒".to_string(),
+                                    "對稱密碼 (S2K)".to_string(),
+                                    3u8,
+                                ),
+                                DetectedEncryption::Plaintext => (
+                                    "__plain__".to_string(),
+                                    "📄".to_string(),
+                                    "明文未加密".to_string(),
+                                    4u8,
+                                ),
+                                DetectedEncryption::Unknown => (
+                                    "__unknown__".to_string(),
+                                    "❔".to_string(),
+                                    "無法識別加密資訊".to_string(),
+                                    5u8,
+                                ),
+                            };
+
+                            let item = legend
+                                .entry(group_id)
+                                .or_insert_with(|| (icon.clone(), label, 0, sort_rank));
+                            item.2 += 1;
+
+                            paint_line(&format!("{} {}", icon, file_name), TerminalColor::Cyan);
                         }
+
+                        if icons_dirty
+                            && !GameConfig::is_readonly_config(
+                                &GameConfig::get_unified_config_path(),
+                            )
+                        {
+                            let _ = GameConfig::write_unified_config(&unified);
+                        }
+
                         println!("------------------------------------------------------------");
-                        println!(
-                            "💡 下載密文: 'a -d [檔名]' | 下載解密: 'a -dx [檔名]' | 下載解密打印: 'a -dxp [檔名]'"
-                        );
+                        let mut legend_rows: Vec<(u8, String, String, usize)> = legend
+                            .into_values()
+                            .map(|(icon, label, count, rank)| (rank, icon, label, count))
+                            .collect();
+                        legend_rows.sort_by(|a, b| a.0.cmp(&b.0).then(b.3.cmp(&a.3)).then(a.2.cmp(&b.2)));
+                        for (_, icon, label, count) in legend_rows {
+                            println!("{} {} {}", icon, label, dim_text(&format!("({})", count)));
+                        }
                     }
-                    Err(e) => println!("⚠️ 獲取清單失敗: {}", e),
+                    Err(e) => println!("{}  獲取清單失敗: {}", err_text("錯誤"), e),
                 }
             }
-            Err(e) => println!("❌ 錯誤：{}", e),
+            Err(e) => println!("{}  {}", err_text("錯誤"), e),
         }
         return;
     }
