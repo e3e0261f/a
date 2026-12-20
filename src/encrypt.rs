@@ -25,9 +25,62 @@ pub fn validate_gpg_key_not_ssh(key_str: &str) -> Result<(), String> {
     Ok(())
 }
 
+// 正規化 GPG 金鑰標識：剝離演算法前綴（如 rsa3072/D7C2DF9FA0283056）與指紋內部空白
+pub fn normalize_gpg_key_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    if let Some((prefix, rest)) = trimmed.split_once('/') {
+        let rest_no_bang = rest.strip_suffix('!').unwrap_or(rest);
+        let prefix_valid = !prefix.is_empty()
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let rest_is_hex_id =
+            rest_no_bang.len() >= 8 && rest_no_bang.chars().all(|c| c.is_ascii_hexdigit());
+        if prefix_valid && rest_is_hex_id {
+            return rest.to_string();
+        }
+    }
+
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact_no_bang = compact.strip_suffix('!').unwrap_or(&compact);
+    if compact_no_bang.len() >= 16 && compact_no_bang.chars().all(|c| c.is_ascii_hexdigit()) {
+        return compact;
+    }
+
+    trimmed.to_string()
+}
+
+// 驗證指定 GPG 金鑰是否存在可用公鑰於本地 keyring
+pub fn verify_gpg_public_key(gpg_user_id: &str) -> Result<(), String> {
+    let clean_id = normalize_gpg_key_id(gpg_user_id);
+    validate_gpg_key_not_ssh(&clean_id)?;
+    let output = Command::new("gpg")
+        .arg("--batch")
+        .arg("--list-keys")
+        .arg("--with-colons")
+        .arg(&clean_id)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("無法調用 GPG 核心: {}", e))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.lines().next().unwrap_or("找不到對應的 GPG 公鑰").trim();
+        Err(format!("找不到公鑰 [{}]: {}", clean_id, msg))
+    }
+}
+
 // 🔐 調用本地 GPG 鎖定公鑰進行加密（並發線程寫入，防 64KB 管道死鎖）
 pub fn encrypt_with_gpg(data: &[u8], gpg_user_id: &str) -> Result<String, String> {
-    validate_gpg_key_not_ssh(gpg_user_id)?;
+    let clean_id = normalize_gpg_key_id(gpg_user_id);
+    validate_gpg_key_not_ssh(&clean_id)?;
 
     let mut child = Command::new("gpg")
         .arg("--batch")
@@ -36,7 +89,7 @@ pub fn encrypt_with_gpg(data: &[u8], gpg_user_id: &str) -> Result<String, String
         .arg("always")
         .arg("--encrypt")
         .arg("--recipient")
-        .arg(gpg_user_id)
+        .arg(&clean_id)
         .arg("--armor")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

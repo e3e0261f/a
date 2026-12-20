@@ -38,10 +38,10 @@ in
 if !(builtins.pathExists lockFilePath) then
   throw ''
     缺少 Cargo.lock，無法進行可重現的 Nix 建置！
-    請在專案根目錄執行以下任一指令產生鎖定檔並納入 git 追蹤：
+    請在專案根目錄執行以下任一指令產生鎖定檔：
       ./deploy.sh --lock
     或：
-      nix develop --command cargo generate-lockfile && git add Cargo.lock
+      nix-shell --run "cargo generate-lockfile"
   ''
 else
 rustPlatform.buildRustPackage {

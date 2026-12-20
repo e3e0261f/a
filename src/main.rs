@@ -12,7 +12,8 @@ use std::time::Instant;
 
 use a::encrypt::{
     calculate_gpg_layer, decrypt_bytes_with_gpg, decrypt_with_gpg, encrypt_symmetric_s2k,
-    encrypt_with_gpg, validate_gpg_key_not_ssh, DEFAULT_S2K_COUNT,
+    encrypt_with_gpg, normalize_gpg_key_id, validate_gpg_key_not_ssh, verify_gpg_public_key,
+    DEFAULT_S2K_COUNT,
 };
 use a::gist::{
     atomic_replace_gist_file, create_clean_slate_gist, delete_gist, delete_gist_file,
@@ -25,15 +26,47 @@ use a::{
     GameConfig,
 };
 
+fn use_quiet_ansi() -> bool {
+    io::stdout().is_terminal() && env::var("NO_COLOR").is_err()
+}
+
+fn dim_text(text: &str) -> String {
+    if use_quiet_ansi() {
+        format!("\x1b[2m{}\x1b[0m", text)
+    } else {
+        text.to_string()
+    }
+}
+
+fn ok_text(text: &str) -> String {
+    if use_quiet_ansi() {
+        format!("\x1b[32m{}\x1b[0m", text)
+    } else {
+        text.to_string()
+    }
+}
+
+fn err_text(text: &str) -> String {
+    if use_quiet_ansi() {
+        format!("\x1b[31m{}\x1b[0m", text)
+    } else {
+        text.to_string()
+    }
+}
+
 fn prompt_input(prompt: &str, default: Option<&str>) -> String {
     if let Some(def) = default {
-        print!("🔹 {} [預設: {}]: ", prompt, def);
+        if !def.is_empty() {
+            print!("{} {}: ", prompt, dim_text(&format!("[{}]", def)));
+        } else {
+            print!("{}: ", prompt);
+        }
     } else {
-        print!("🔹 {}: ", prompt);
+        print!("{}: ", prompt);
     }
-    io::stdout().flush().unwrap();
+    let _ = io::stdout().flush();
     let mut buffer = String::new();
-    io::stdin().read_line(&mut buffer).unwrap();
+    let _ = io::stdin().read_line(&mut buffer);
     let trimmed = buffer.trim();
     if trimmed.is_empty() {
         default.unwrap_or("").to_string()
@@ -42,151 +75,248 @@ fn prompt_input(prompt: &str, default: Option<&str>) -> String {
     }
 }
 
-// 🛡️ 系統初始化配置精靈 (嚴格 GPG 鎖定)
+#[cfg(unix)]
+fn read_secret_line() -> String {
+    use std::os::unix::io::AsRawFd;
+
+    struct EchoGuard {
+        fd: libc::c_int,
+        orig: libc::termios,
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+            }
+        }
+    }
+
+    let _guard = if io::stdin().is_terminal() {
+        let fd = io::stdin().as_raw_fd();
+        let mut orig = std::mem::MaybeUninit::<libc::termios>::zeroed();
+        let ok = unsafe { libc::tcgetattr(fd, orig.as_mut_ptr()) } == 0;
+        if ok {
+            let orig = unsafe { orig.assume_init() };
+            let mut hidden = orig;
+            hidden.c_lflag &= !libc::ECHO;
+            unsafe {
+                libc::tcsetattr(fd, libc::TCSANOW, &hidden);
+            }
+            Some(EchoGuard { fd, orig })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut buffer = String::new();
+    let _ = io::stdin().read_line(&mut buffer);
+    if io::stdin().is_terminal() {
+        println!();
+    }
+    buffer.trim().to_string()
+}
+
+#[cfg(not(unix))]
+fn read_secret_line() -> String {
+    let mut buffer = String::new();
+    let _ = io::stdin().read_line(&mut buffer);
+    buffer.trim().to_string()
+}
+
+fn prompt_secret(prompt: &str, default_label: Option<&str>) -> String {
+    if let Some(label) = default_label {
+        print!("{} {}: ", prompt, dim_text(&format!("[{}]", label)));
+    } else {
+        print!("{}: ", prompt);
+    }
+    let _ = io::stdout().flush();
+    read_secret_line()
+}
+
+// 系統初始化配置精靈（安靜簡潔排版、自動正規化 GPG Key ID、隱藏 Token 輸入）
 fn run_init_wizard() {
-    println!("\n╔══════════════════════════════════════════════════════════════╗");
-    println!("║       🛡️  Cyber-NOte 機密系統 · 基礎配置與金鑰鎖定         ║");
-    println!("╚══════════════════════════════════════════════════════════════╝");
-    println!("提示: 直接按下 Enter 可保留括號中的 [現有配置/預設值]。\n");
+    println!();
+    if use_quiet_ansi() {
+        println!("\x1b[1mCyber-NOte\x1b[0m  {}", dim_text("基礎配置"));
+    } else {
+        println!("Cyber-NOte  基礎配置");
+    }
+    println!("{}", dim_text("直接按 Enter 保留方括號中的預設值。"));
+    println!();
 
+    let mut unified = GameConfig::read_unified_config();
+    let mut has_error = false;
+
+    // 1. 筆記目錄
     let current_dir = GameConfig::get_note_dir();
-    let current_dir_str = current_dir.to_str().unwrap_or("~/BOok/NOte");
-
-    // 1. 目錄配置
-    let note_dir_input = prompt_input("請確認機密文檔本地存儲目錄", Some(current_dir_str));
+    let current_dir_str = current_dir.to_str().unwrap_or("~/.local/share/cyber-note/notes");
+    let note_dir_input = prompt_input("1/4 筆記目錄", Some(current_dir_str));
     let note_dir = match GameConfig::set_persistent_dir(&note_dir_input) {
         Ok(d) => {
-            println!("  ↳ 📂 存儲目錄已確認: {:?}", d);
+            println!("    {}  {}", ok_text("已保存"), d.display());
             d
         }
         Err(e) => {
-            println!("  ⚠️ 寫入目錄失敗 ({})，維持原目錄", e);
+            println!("    {}  寫入失敗 ({})，維持原目錄", err_text("錯誤"), e);
+            has_error = true;
             current_dir
         }
     };
+    unified.note_dir = Some(note_dir.to_string_lossy().into_owned());
+    println!();
 
-    // 2. GPG 金鑰配置（嚴格檢查並拒絕 SSH 密鑰）
-    println!("\n--- [步驟 1/3: 鎖定 GPG 金鑰] ---");
-    let existing_key = GameConfig::get_gpg_user_id().unwrap_or_default();
+    // 2. GPG 金鑰（自動剝離 rsa3072/ 等演算法前綴並驗證本地公鑰存在）
+    let existing_key_raw = GameConfig::get_gpg_user_id().unwrap_or_default();
+    let existing_key = normalize_gpg_key_id(&existing_key_raw);
     let key_prompt_default = if existing_key.is_empty() {
         None
     } else {
         Some(existing_key.as_str())
     };
 
+    let mut selected_key_id = String::new();
     loop {
-        let key_id = prompt_input(
-            "請輸入 GPG 金鑰標識 (指紋/子金鑰ID/用戶標識，嚴禁 SSH 金鑰)",
-            key_prompt_default,
-        );
-        if key_id.is_empty() {
+        let raw_key = prompt_input("2/4 GPG 金鑰 ID/指紋", key_prompt_default);
+        if raw_key.is_empty() {
+            println!("    {}", dim_text("已略過"));
             break;
         }
 
-        match validate_gpg_key_not_ssh(&key_id) {
-            Ok(_) => {
-                let key_file = note_dir.join("key_id");
-                let _ = fs::write(&key_file, &key_id);
-                println!("  ↳ 🔑 GPG 金鑰已鎖定並存檔: {:?}", key_file);
-                break;
-            }
-            Err(err_msg) => {
-                println!("  ❌ 錯誤：{}", err_msg);
-                println!("  ⚠️ 本系統嚴格遵循 GPG 密鑰規範，請重新輸入正確的 GPG Key ID。");
-            }
+        let clean_key = normalize_gpg_key_id(&raw_key);
+        if let Err(err_msg) = validate_gpg_key_not_ssh(&clean_key) {
+            println!("    {}  {}", err_text("無效"), err_msg);
+            continue;
         }
-    }
 
-    // 3. Gist ID 配置
-    println!("\n--- [步驟 2/3: 雲端 Gist 倉庫標識] ---");
+        if clean_key != raw_key.trim() {
+            println!("    {}  已自動去除前綴/空白 -> {}", dim_text("正規化"), clean_key);
+        }
+
+        if let Err(err_msg) = verify_gpg_public_key(&clean_key) {
+            println!("    {}  {}", err_text("找不到"), err_msg);
+            println!(
+                "    {}",
+                dim_text("請確認本機 keyring 存在該公鑰 (gpg --list-secret-keys --keyid-format=long)")
+            );
+            continue;
+        }
+
+        let key_file = note_dir.join("key_id");
+        let _ = fs::write(&key_file, &clean_key);
+        unified.key_id = Some(clean_key.clone());
+        selected_key_id = clean_key;
+        println!("    {}  {}", ok_text("已鎖定"), selected_key_id);
+        break;
+    }
+    println!();
+
+    // 3. Gist ID
     let existing_gist = GameConfig::get_gist_id().unwrap_or_default();
     let gist_prompt_default = if existing_gist.is_empty() {
         None
     } else {
         Some(existing_gist.as_str())
     };
-    let raw_gist = prompt_input("請輸入 Gist ID 或 URL", gist_prompt_default);
+    let raw_gist = prompt_input("3/4 Gist ID 或 URL", gist_prompt_default);
     let clean_gist_id = GameConfig::extract_clean_id(&raw_gist);
     if !clean_gist_id.is_empty() {
         let gist_file = note_dir.join("gist_id");
         let _ = fs::write(&gist_file, &clean_gist_id);
-        println!(
-            "  ↳ 🌐 Gist ID [{}] 已存檔: {:?}",
-            clean_gist_id, gist_file
-        );
+        unified.gist_id = Some(clean_gist_id.clone());
+        println!("    {}  {}", ok_text("已保存"), clean_gist_id);
+    } else {
+        println!("    {}", dim_text("已略過"));
     }
+    println!();
 
-    // 4. Token 憑證配置 (隱私數據隔離至 ~/.config/cyber-note/secrets/token.gpg)
-    println!("\n--- [步驟 3/3: GitHub 存取憑證封裝與隱私隔離] ---");
+    // 4. GitHub Token（隱藏回顯，避免明文殘留於終端與截圖）
     let secrets_dir = GameConfig::get_secrets_dir();
     let secret_token_file = secrets_dir.join("token.gpg");
     let legacy_token_file = note_dir.join("token.gpg");
     let has_token = secret_token_file.exists() || legacy_token_file.exists();
-    let token_default = if has_token {
-        Some("保留現有加密憑證")
-    } else {
-        None
-    };
-    let token_input = prompt_input("請輸入 GitHub Personal Access Token", token_default);
-    if token_input != "保留現有加密憑證" && !token_input.is_empty() {
-        let active_key = GameConfig::get_gpg_user_id().unwrap_or_default();
-        if active_key.is_empty() {
-            println!("  ❌ 錯誤：未配置鎖定 GPG 金鑰，無法封裝 Token");
+    let token_default = if has_token { Some("保留現有") } else { None };
+    let token_input = prompt_secret("4/4 GitHub Token (輸入已隱藏)", token_default);
+
+    if !token_input.is_empty() && token_input != "保留現有" {
+        if selected_key_id.is_empty() {
+            println!("    {}  尚未設定有效的 GPG 金鑰，無法加密 Token", err_text("失敗"));
+            has_error = true;
         } else {
-            print!(
-                "  ↳ 🔐 正在調用 GPG 金鑰 [{}] 封裝 token.gpg 進行隱私數據隔離...",
-                active_key
-            );
-            io::stdout().flush().unwrap();
-            match encrypt_with_gpg(token_input.as_bytes(), &active_key) {
+            match encrypt_with_gpg(token_input.as_bytes(), &selected_key_id) {
                 Ok(encrypted_token) => {
-                    // 寫入隔離目錄 (~/.config/cyber-note/secrets/token.gpg)
-                    if fs::write(&secret_token_file, encrypted_token.as_bytes()).is_ok() {
+                    if let Err(e) = fs::write(&secret_token_file, encrypted_token.as_bytes()) {
+                        println!("    {}  無法寫入 {}: {}", err_text("失敗"), secret_token_file.display(), e);
+                        has_error = true;
+                    } else {
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(&secret_token_file, fs::Permissions::from_mode(0o600));
+                            let _ = fs::set_permissions(
+                                &secret_token_file,
+                                fs::Permissions::from_mode(0o600),
+                            );
                         }
-                        // 亦備份一份至 note_dir 維持舊工具相容
                         let _ = fs::write(&legacy_token_file, encrypted_token.as_bytes());
-
-                        println!(" [成功]");
                         let _ = record_ledger_entry(
                             "token.gpg",
                             secret_token_file.to_str().unwrap_or("token.gpg"),
-                            &active_key,
+                            &selected_key_id,
                             "GPG_PUBLIC_KEY",
                             0,
                             1,
                             encrypted_token.as_bytes(),
-                            "系統存取憑證密文封裝 (隱私數據隔離: 權限 0600, 目錄 0700)",
+                            "系統存取憑證密文封裝 (權限 0600)",
                         );
-                        println!("  ↳ 🛡️ 憑證已嚴格加密隔離存檔: {:?}", secret_token_file);
-                        println!("  ↳ 🔒 POSIX 許可權: 檔案 0600 (rw-------) / 目錄 0700 (rwx------)");
+                        println!(
+                            "    {}  {} {}",
+                            ok_text("已加密"),
+                            secret_token_file.display(),
+                            dim_text("(0600)")
+                        );
                     }
                 }
-                Err(e) => println!(" [失敗: {}]", e),
+                Err(e) => {
+                    let single_line = e
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    println!("    {}  {}", err_text("失敗"), single_line);
+                    has_error = true;
+                }
             }
         }
     } else if has_token {
-        println!("  ↳ 🛡️ 維持現有 token.gpg 密文憑證隔離保護。");
+        println!("    {}", dim_text("保留現有加密憑證"));
+    } else {
+        println!("    {}", dim_text("已略過"));
     }
 
-    // 💾 寫入全域統一設定檔 (~/.local/share/cyber-note/config.json)
-    let mut unified = GameConfig::read_unified_config();
-    unified.note_dir = Some(note_dir.to_str().unwrap_or("").to_string());
-    if let Ok(key) = GameConfig::get_gpg_user_id() {
-        unified.key_id = Some(key);
-    }
-    if let Ok(gid) = GameConfig::get_gist_id() {
-        unified.gist_id = Some(gid);
-    }
-    unified.token_path = Some(secret_token_file.to_str().unwrap_or("").to_string());
+    // 同步寫入統一設定檔
+    unified.token_path = Some(secret_token_file.to_string_lossy().into_owned());
     unified.last_updated = Some(Local::now().to_rfc3339());
-    let _ = GameConfig::write_unified_config(&unified);
-    println!("  ↳ 💾 統一設定檔已同步落盤: {:?}", GameConfig::get_unified_config_path());
+    let config_path = GameConfig::get_unified_config_path();
+    if let Err(e) = GameConfig::write_unified_config(&unified) {
+        println!();
+        println!("{}  無法寫入設定檔 {}: {}", err_text("錯誤"), config_path.display(), e);
+        return;
+    }
 
-    println!("\n✨ 系統配置與金鑰鎖定已完成！\n");
+    println!();
+    if has_error {
+        println!(
+            "{}  設定檔已保存 ({})，但部分步驟未完成，請依上方提示修正後重試。",
+            err_text("配置未完全完成"),
+            config_path.display()
+        );
+    } else {
+        println!("{}  {}", ok_text("配置完成"), dim_text(&config_path.display().to_string()));
+    }
+    println!();
 }
 
 fn get_github_token(verbose: bool) -> Result<String, String> {

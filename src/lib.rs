@@ -245,33 +245,33 @@ impl GameConfig {
         }
     }
 
-    // 🔑 動態提領並驗證 GPG 金鑰指紋（嚴格禁止 SSH 金鑰）
+    // 🔑 動態提領並驗證 GPG 金鑰指紋（嚴格禁止 SSH 金鑰，自動剝離 rsa3072/ 等前綴）
     pub fn get_gpg_user_id() -> Result<String, String> {
         if let Ok(val) = env::var("A_GPG_KEY") {
-            let trimmed = val.trim().to_string();
-            if !trimmed.is_empty() {
-                crate::encrypt::validate_gpg_key_not_ssh(&trimmed)?;
-                return Ok(trimmed);
+            let clean = crate::encrypt::normalize_gpg_key_id(&val);
+            if !clean.is_empty() {
+                crate::encrypt::validate_gpg_key_not_ssh(&clean)?;
+                return Ok(clean);
             }
         }
 
         // 1. 優先從統一設定檔讀取 (~/.local/share/cyber-note/config.json)
         let unified = Self::read_unified_config();
         if let Some(ref k) = unified.key_id {
-            let trimmed = k.trim().to_string();
-            if !trimmed.is_empty() {
-                crate::encrypt::validate_gpg_key_not_ssh(&trimmed)?;
-                return Ok(trimmed);
+            let clean = crate::encrypt::normalize_gpg_key_id(k);
+            if !clean.is_empty() {
+                crate::encrypt::validate_gpg_key_not_ssh(&clean)?;
+                return Ok(clean);
             }
         }
 
         // 2. 檢查 ~/.local/share/cyber-note/key_id
         let share_key = Self::get_app_config_dir().join("key_id");
         if let Ok(content) = fs::read_to_string(&share_key) {
-            let trimmed = content.trim().to_string();
-            if !trimmed.is_empty() {
-                crate::encrypt::validate_gpg_key_not_ssh(&trimmed)?;
-                return Ok(trimmed);
+            let clean = crate::encrypt::normalize_gpg_key_id(&content);
+            if !clean.is_empty() {
+                crate::encrypt::validate_gpg_key_not_ssh(&clean)?;
+                return Ok(clean);
             }
         }
 
@@ -279,10 +279,10 @@ impl GameConfig {
         let note_dir = Self::get_note_dir();
         let key_file = note_dir.join("key_id");
         if let Ok(content) = fs::read_to_string(&key_file) {
-            let trimmed = content.trim().to_string();
-            if !trimmed.is_empty() {
-                crate::encrypt::validate_gpg_key_not_ssh(&trimmed)?;
-                return Ok(trimmed);
+            let clean = crate::encrypt::normalize_gpg_key_id(&content);
+            if !clean.is_empty() {
+                crate::encrypt::validate_gpg_key_not_ssh(&clean)?;
+                return Ok(clean);
             }
         }
 
@@ -290,10 +290,10 @@ impl GameConfig {
         let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
         let legacy_key = PathBuf::from(&home).join(".config").join("cyber-note").join("key_id");
         if let Ok(content) = fs::read_to_string(&legacy_key) {
-            let trimmed = content.trim().to_string();
-            if !trimmed.is_empty() {
-                crate::encrypt::validate_gpg_key_not_ssh(&trimmed)?;
-                return Ok(trimmed);
+            let clean = crate::encrypt::normalize_gpg_key_id(&content);
+            if !clean.is_empty() {
+                crate::encrypt::validate_gpg_key_not_ssh(&clean)?;
+                return Ok(clean);
             }
         }
 
