@@ -153,13 +153,97 @@ pub fn list_gist_files(token: &str, verbose: bool) -> Result<Vec<String>, String
     }
 }
 
-/// 單次請求獲取 Gist 檔案名稱與內容（供 `a -l` 識別每個檔案的加密金鑰圖示；超長截斷檔案僅拉取開頭封包）
+#[derive(Clone, Debug)]
+pub struct GistFileEntry {
+    pub name: String,
+    pub content: Option<String>,
+    pub modified_at: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct GistMtimeCache {
+    gist_id: String,
+    head_version: String,
+    mtimes: std::collections::BTreeMap<String, String>,
+}
+
+fn gist_mtime_cache_path() -> std::path::PathBuf {
+    GameConfig::get_state_dir().join("gist_mtimes.json")
+}
+
+fn load_gist_mtime_cache(gist_id: &str) -> Option<GistMtimeCache> {
+    let text = std::fs::read_to_string(gist_mtime_cache_path()).ok()?;
+    let cache: GistMtimeCache = serde_json::from_str(&text).ok()?;
+    if cache.gist_id == gist_id {
+        Some(cache)
+    } else {
+        None
+    }
+}
+
+fn save_gist_mtime_cache(cache: &GistMtimeCache) {
+    let path = gist_mtime_cache_path();
+    if let Ok(json) = serde_json::to_string_pretty(cache) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn file_state_signature(meta: &Value) -> (u64, String) {
+    let size = meta["size"].as_u64().unwrap_or(0);
+    let truncated = meta["truncated"].as_bool().unwrap_or(false);
+    if !truncated {
+        if let Some(c) = meta["content"].as_str() {
+            return (size, crate::ledger::compute_sha256(c.as_bytes()));
+        }
+    }
+    (size, "truncated".to_string())
+}
+
+fn fetch_gist_revision_state(
+    client: &Client,
+    gist_url: &str,
+    version: &str,
+    token: &str,
+) -> Option<std::collections::HashMap<String, (u64, String)>> {
+    let rev_url = format!("{}/{}", gist_url, version);
+    let res = client
+        .get(&rev_url)
+        .header("Authorization", format!("Bearer {}", token))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let text = res.text().ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    let files_obj = val["files"].as_object()?;
+    let mut map = std::collections::HashMap::with_capacity(files_obj.len());
+    for (name, meta) in files_obj {
+        map.insert(name.clone(), file_state_signature(meta));
+    }
+    Some(map)
+}
+
+/// 獲取 Gist 檔案名稱、內容標頭與每個檔案的最後修改時間（新到舊排序；搭配狀態快取加速）
 pub fn list_gist_files_with_content(
     token: &str,
     verbose: bool,
-) -> Result<Vec<(String, Option<String>)>, String> {
+) -> Result<Vec<GistFileEntry>, String> {
+    const MAX_HISTORY_SCAN: usize = 20;
+
     let client = build_client();
-    let url = GameConfig::get_gist_url()?;
+    let gist_id = GameConfig::get_gist_id()?;
+    let url = format!("{}/{}", GameConfig::GIST_BASE_API, gist_id);
 
     if verbose {
         println!("  📡 [網路] 正在向 {} 掃描倉庫清單與密文標頭...", url);
@@ -195,6 +279,117 @@ pub fn list_gist_files_with_content(
         .as_object()
         .ok_or_else(|| "❌ 解析 Gist 檔案架構失敗".to_string())?;
 
+    let fallback_time = json_val["updated_at"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+
+    // 建立當前各檔案狀態簽章
+    let mut current_sigs: std::collections::HashMap<String, (u64, String)> =
+        std::collections::HashMap::with_capacity(files_obj.len());
+    for (name, meta) in files_obj {
+        current_sigs.insert(name.clone(), file_state_signature(meta));
+    }
+
+    // 從 history 計算每個檔案最後一次變動時間（配合本地快取避免重複請求）
+    let history: Vec<(String, String)> = json_val["history"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let v = item["version"].as_str()?;
+                    let t = item["committed_at"].as_str()?;
+                    Some((v.to_string(), t.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut mtimes: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+
+    if let Some((head_ver, head_time)) = history.first() {
+        let cache = load_gist_mtime_cache(&gist_id);
+        let cache_exact_hit = cache
+            .as_ref()
+            .map(|c| {
+                c.head_version == *head_ver
+                    && files_obj.keys().all(|k| c.mtimes.contains_key(k))
+            })
+            .unwrap_or(false);
+
+        if cache_exact_hit {
+            if verbose {
+                println!("  ⚡ [快取] 命中檔案修改時間快取 (version {})", &head_ver[..head_ver.len().min(7)]);
+            }
+            mtimes = cache.unwrap().mtimes;
+        } else {
+            let mut resolved: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut prev_state = current_sigs;
+            let mut prev_time = head_time.clone();
+            let cached_ver = cache.as_ref().map(|c| c.head_version.as_str());
+            let mut scanned = 0usize;
+
+            for (ver, committed_at) in history.iter().skip(1).take(MAX_HISTORY_SCAN) {
+                if resolved.len() == files_obj.len() {
+                    break;
+                }
+                scanned += 1;
+                if let Some(this_state) = fetch_gist_revision_state(&client, &url, ver, token) {
+                    for name in files_obj.keys() {
+                        if resolved.contains(name) {
+                            continue;
+                        }
+                        let changed = match (prev_state.get(name), this_state.get(name)) {
+                            (Some(p), Some(t)) => p != t,
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if changed {
+                            mtimes.insert(name.clone(), prev_time.clone());
+                            resolved.insert(name.clone());
+                        }
+                    }
+                    prev_state = this_state;
+                    prev_time = committed_at.clone();
+
+                    // 若接續到快取版本，直接繼承未變動檔案的舊修改時間
+                    if cached_ver == Some(ver.as_str()) {
+                        if let Some(ref c) = cache {
+                            for name in files_obj.keys() {
+                                if !resolved.contains(name) {
+                                    if let Some(old_t) = c.mtimes.get(name) {
+                                        mtimes.insert(name.clone(), old_t.clone());
+                                        resolved.insert(name.clone());
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            if verbose && scanned > 0 {
+                println!("  🕒 [歷史] 已回溯 {} 個修訂版本以計算檔案修改時間", scanned);
+            }
+
+            for name in files_obj.keys() {
+                if !mtimes.contains_key(name) {
+                    mtimes.insert(name.clone(), prev_time.clone());
+                }
+            }
+
+            save_gist_mtime_cache(&GistMtimeCache {
+                gist_id: gist_id.clone(),
+                head_version: head_ver.clone(),
+                mtimes: mtimes.clone(),
+            });
+        }
+    }
+
     let mut result = Vec::with_capacity(files_obj.len());
     for (name, meta) in files_obj {
         let truncated = meta["truncated"].as_bool().unwrap_or(false);
@@ -212,11 +407,19 @@ pub fn list_gist_files_with_content(
         } else {
             meta["content"].as_str().map(|s| s.to_string())
         };
-        result.push((name.clone(), content_opt));
+        let modified_at = mtimes
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| fallback_time.clone());
+        result.push(GistFileEntry {
+            name: name.clone(),
+            content: content_opt,
+            modified_at,
+        });
     }
 
-    // 依檔名排序（與 GitHub Gist 顯示順序一致）
-    result.sort_by(|a, b| a.0.cmp(&b.0));
+    // 依檔案修改時間由新到舊排序（時間相同時依檔名字母排序）
+    result.sort_by(|a, b| b.modified_at.cmp(&a.modified_at).then_with(|| a.name.cmp(&b.name)));
     Ok(result)
 }
 

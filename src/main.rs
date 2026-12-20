@@ -2177,8 +2177,8 @@ fn main() {
 
                         println!("雲端檔案清單 (共 {} 個)：", entries.len());
                         println!("------------------------------------------------------------");
-                        for (file_name, content_opt) in &entries {
-                            let enc = match content_opt {
+                        for (idx, entry) in entries.iter().enumerate() {
+                            let enc = match &entry.content {
                                 Some(c) => detect_content_encryption(c),
                                 None => DetectedEncryption::Unknown,
                             };
@@ -2229,7 +2229,10 @@ fn main() {
                                 .or_insert_with(|| (icon.clone(), label, 0, sort_rank));
                             item.2 += 1;
 
-                            paint_line(&format!("{} {}", icon, file_name), TerminalColor::Cyan);
+                            paint_line(
+                                &format!("{:02} {} {}", idx + 1, icon, entry.name),
+                                TerminalColor::Cyan,
+                            );
                         }
 
                         if icons_dirty
